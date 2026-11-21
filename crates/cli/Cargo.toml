@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dotenvy.workspace = true
 backends = { path = "../backends" }
 domain = { path = "../domain" }
 runtime = { path = "../runtime" }

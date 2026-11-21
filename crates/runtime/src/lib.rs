@@ -33,9 +33,19 @@ impl Runner {
             case_id: task.case.id.clone(),
         });
 
+        let event_sender = self.events.clone();
+        let output_run_id = run_id;
+        let on_output = Arc::new(move |chunk| {
+            let _ = event_sender.send(HarnessEvent::Output {
+                run_id: output_run_id,
+                chunk,
+            });
+        });
+        let mut task = task;
+        task.run_id = run_id;
         let result = timeout(
             Duration::from_millis(timeout_ms),
-            self.agent.run(task.clone()),
+            self.agent.run(task.clone(), on_output),
         )
         .await;
         let (status, output, error) = match result {

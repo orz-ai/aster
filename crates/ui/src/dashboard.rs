@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use gpui::{div, rgb, Context, IntoElement, Render, Window};
 use gpui::prelude::*;
-use backends::MockAgent;
-use domain::{AgentTask, RunResult, RunStatus, TestCase};
+use backends::{MockAgent, OpenAiCompatibleAgent};
+use domain::{AgentRunner, AgentTask, RunResult, RunStatus, TestCase};
 use runtime::Runner;
 use serde_json::json;
 use uuid::Uuid;
@@ -22,6 +22,49 @@ pub(crate) struct Dashboard {
 
 impl Dashboard {
     pub(crate) fn run_smoke(&mut self, cx: &mut Context<Self>) {
+        self.run_task(
+            Arc::new(MockAgent),
+            AgentTask {
+                run_id: Uuid::new_v4(),
+                case: TestCase {
+                    id: "smoke".into(),
+                    input: json!({ "message": "hello" }),
+                    expected: None,
+                    timeout_ms: 1_000,
+                    tags: vec!["smoke".into()],
+                },
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn run_configured_assistant(&mut self, cx: &mut Context<Self>) {
+        let agent = match OpenAiCompatibleAgent::from_env() {
+            Ok(agent) => Arc::new(agent),
+            Err(error) => {
+                self.persistence_error = Some(error.to_string());
+                self.event_lines.push(format!("Assistant configuration error: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.run_task(
+            agent,
+            AgentTask {
+                run_id: Uuid::new_v4(),
+                case: TestCase {
+                    id: "assistant-demo".into(),
+                    input: json!({ "message": "Introduce yourself in one concise sentence." }),
+                    expected: None,
+                    timeout_ms: 120_000,
+                    tags: vec!["assistant".into()],
+                },
+            },
+            cx,
+        );
+    }
+
+    fn run_task(&mut self, agent: Arc<dyn AgentRunner>, task: AgentTask, cx: &mut Context<Self>) {
         if self.is_running {
             return;
         }
@@ -30,17 +73,7 @@ impl Dashboard {
         self.event_lines = vec!["Starting smoke case…".into()];
         cx.notify();
 
-        let (runner, mut events) = Runner::new(Arc::new(MockAgent));
-        let task = AgentTask {
-            run_id: Uuid::new_v4(),
-            case: TestCase {
-                id: "smoke".into(),
-                input: json!({ "message": "hello" }),
-                expected: None,
-                timeout_ms: 1_000,
-                tags: vec!["smoke".into()],
-            },
-        };
+        let (runner, mut events) = Runner::new(agent);
 
         // MockAgent completes immediately. Real backends will move this work to
         // a background task so network or process execution never blocks GPUI.

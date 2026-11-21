@@ -55,11 +55,16 @@ fn page_header(dashboard: &Dashboard, cx: &mut Context<Dashboard>) -> impl IntoE
         .child(div().flex().flex_col().gap_1()
             .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("Overview"))
             .child(div().text_sm().text_color(rgb(theme::MUTED_TEXT)).child("A local workspace for evaluating agents and models.")))
-        .child(div().id("run-smoke").px_4().py_2().rounded_md()
-            .bg(rgb(if dashboard.is_running { theme::DISABLED } else { theme::PRIMARY }))
-            .text_color(rgb(0xf8fafc)).cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.run_smoke(cx)))
-            .child(if dashboard.is_running { "Running…" } else { "Run smoke test" }))
+        .child(div().flex().gap_3()
+            .child(div().id("run-assistant").px_4().py_2().rounded_md()
+                .bg(rgb(if dashboard.is_running { theme::DISABLED } else { theme::PRIMARY }))
+                .text_color(rgb(0xf8fafc)).cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.run_configured_assistant(cx)))
+                .child(if dashboard.is_running { "Running…" } else { "Ask configured AI" }))
+            .child(div().id("run-smoke").px_4().py_2().rounded_md()
+                .bg(rgb(theme::PRIMARY_SELECTED)).text_color(rgb(theme::PRIMARY_LIGHT)).cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.run_smoke(cx)))
+                .child("Run smoke")))
 }
 
 fn nav_item(label: &'static str, selected: bool) -> impl IntoElement {

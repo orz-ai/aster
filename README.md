@@ -19,6 +19,23 @@ cargo run -p cli -- ui
 cargo test --workspace
 ```
 
+## OpenAI-compatible backend
+
+Create a local `.env` file (it is Git-ignored) with `OPENAI_API_KEY` and
+`OPENAI_MODEL`; optionally set `OPENAI_BASE_URL` for a compatible provider:
+
+```dotenv
+OPENAI_API_KEY=your-api-key
+OPENAI_MODEL=your-model-id
+OPENAI_BASE_URL=https://api.openai.com/v1
+```
+
+Then run a prompt from the CLI:
+
+```powershell
+cargo run -p cli -- ask "Explain Rust ownership in one sentence."
+```
+
 `harness ui` opens the initial GPUI dashboard. It currently provides a visual overview;
 connecting its controls and event feed to the runner is the next increment.
 

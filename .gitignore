@@ -8,6 +8,11 @@
 # Local Harness run history
 /harness-results.jsonl
 
+# Local credentials for OpenAI-compatible providers
+.env
+.env.*
+!.env.example
+
 # Editor and IDE state
 /.idea/
 /.vscode/
