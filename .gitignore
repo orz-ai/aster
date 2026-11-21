@@ -1,0 +1,21 @@
+.agents
+.aws
+.codex
+
+# Rust build artifacts. GPUI debug builds can consume several gigabytes.
+/target/
+
+# Local Harness run history
+/harness-results.jsonl
+
+# Editor and IDE state
+/.idea/
+/.vscode/
+*.swp
+*.swo
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+架构方案.md
