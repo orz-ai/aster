@@ -11,12 +11,22 @@ pub type OutputHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequest {
-    pub input: Value,
+    pub messages: Vec<Value>,
+    pub tools: Vec<ToolDefinition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub output: Value,
+    /// Whether text was already delivered through the output handler.
+    pub streamed: bool,
 }
 
 #[derive(Debug, Error)]
@@ -29,11 +39,14 @@ pub enum BackendError {
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
-    async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, BackendError>;
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        on_output: OutputHandler,
+    ) -> Result<ModelResponse, BackendError>;
 }
 
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn run(&self, task: AgentTask, on_output: OutputHandler) -> Result<Value, BackendError>;
 }
-

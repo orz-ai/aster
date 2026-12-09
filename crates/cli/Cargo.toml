@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "aster"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:ui"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -11,8 +19,12 @@ dotenvy.workspace = true
 backends = { path = "../backends" }
 domain = { path = "../domain" }
 runtime = { path = "../runtime" }
-ui = { path = "../ui" }
+storage = { path = "../storage" }
+ui = { path = "../ui", optional = true }
 serde_json.workspace = true
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

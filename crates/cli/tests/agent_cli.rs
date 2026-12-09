@@ -1,0 +1,330 @@
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::thread;
+
+fn request(stream: &mut std::net::TcpStream) -> Value {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&bytes[..header_end]);
+    let size: usize = headers
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|s| s.trim().parse().unwrap())
+        })
+        .unwrap();
+    while bytes.len() < header_end + size {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    serde_json::from_slice(&bytes[header_end..header_end + size]).unwrap()
+}
+
+fn reply(stream: &mut std::net::TcpStream, body: Value) {
+    let body = body.to_string();
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+}
+
+#[test]
+fn tool_call_followup_and_session_are_recorded() {
+    let dir = std::env::temp_dir().join(format!("aster-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let first = request(&mut stream);
+        assert!(first.get("tools").is_some());
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hello\"}"}}]}}]}),
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        let second = request(&mut stream);
+        assert_eq!(
+            second["messages"].as_array().unwrap().last().unwrap()["tool_call_id"],
+            "call_1"
+        );
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":"Done"}}]}),
+        );
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["--print", "create a file"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Done");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hello.txt")).unwrap(),
+        "hello"
+    );
+    let path = std::fs::read_dir(dir.join(".aster/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn json_mode_accepts_stdin_without_saving_a_session() {
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("aster-json-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let input = request(&mut stream);
+        assert_eq!(
+            input["messages"].as_array().unwrap().last().unwrap()["content"],
+            "piped input"
+        );
+        assert!(input.get("tools").is_none());
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":"answer"}}]}),
+        );
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["--mode", "json", "--no-session", "--no-tools"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped input")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(event["message"]["content"], "answer");
+    assert!(!dir.join(".aster").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn continue_sends_previous_messages() {
+    let dir = std::env::temp_dir().join(format!("aster-resume-{}", uuid::Uuid::new_v4()));
+    let sessions = dir.join(".aster/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let id = uuid::Uuid::new_v4();
+    let saved = json!({"id":id,"cwd":dir,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"previous answer"}]});
+    std::fs::write(sessions.join(format!("{id}.json")), saved.to_string()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let input = request(&mut stream);
+        let messages = input["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "first");
+        assert_eq!(messages[2]["content"], "previous answer");
+        assert_eq!(messages[3]["content"], "next");
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":"continued"}}]}),
+        );
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["--continue", "--print", "next"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "continued");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn reply_stream(stream: &mut std::net::TcpStream, frames: &[Value]) {
+    let mut body = String::new();
+    for frame in frames {
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+    for chunk in body.as_bytes().chunks(7) {
+        stream.write_all(chunk).unwrap();
+    }
+}
+
+#[test]
+fn streaming_reassembles_tool_arguments_and_unicode() {
+    let dir = std::env::temp_dir().join(format!("aster-stream-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let first = request(&mut stream);
+        assert_eq!(first["stream"], true);
+        reply_stream(
+            &mut stream,
+            &[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write","arguments":"{\"path\":\"hi.txt\","}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"你好\"}"}}]}}]}),
+            ],
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        let second = request(&mut stream);
+        assert_eq!(
+            second["messages"].as_array().unwrap().last().unwrap()["tool_call_id"],
+            "call_1"
+        );
+        reply_stream(
+            &mut stream,
+            &[
+                json!({"choices":[{"delta":{"content":"完成"}}]}),
+                json!({"choices":[{"delta":{"content":"了"}}]}),
+            ],
+        );
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["--print", "--no-session", "test"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "完成了");
+    assert_eq!(std::fs::read_to_string(dir.join("hi.txt")).unwrap(), "你好");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selected_tools_cannot_be_bypassed_by_model() {
+    let dir = std::env::temp_dir().join(format!("aster-tools-select-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let first = request(&mut stream);
+        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(first["tools"][0]["function"]["name"], "read");
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"blocked.txt\",\"content\":\"bad\"}"}}]}}]}),
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        let second = request(&mut stream);
+        assert!(
+            second["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("not enabled")
+        );
+        reply(
+            &mut stream,
+            json!({"choices":[{"message":{"role":"assistant","content":"blocked"}}]}),
+        );
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["--print", "--no-session", "--tools", "read", "test"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("blocked.txt").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ask_uses_shared_provider_and_keeps_all_streamed_output() {
+    let dir = std::env::temp_dir().join(format!("aster-ask-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let input = request(&mut stream);
+        assert_eq!(input["messages"][0]["content"], "hello");
+        reply_stream(
+            &mut stream,
+            &[
+                json!({"choices":[{"delta":{"content":"hello "}}]}),
+                json!({"choices":[{"delta":{"content":"world"}}]}),
+            ],
+        );
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_aster"))
+        .current_dir(&dir)
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_MODEL", "test")
+        .args(["ask", "hello"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "hello world"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

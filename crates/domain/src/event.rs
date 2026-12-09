@@ -18,3 +18,25 @@ pub enum HarnessEvent {
         message: String,
     },
 }
+
+/// Presentation-independent events from an interactive agent turn.
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    TextDelta(String),
+    AssistantMessage {
+        text: String,
+        streamed: bool,
+        final_message: bool,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        error: bool,
+        output: String,
+    },
+}

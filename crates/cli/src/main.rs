@@ -1,24 +1,61 @@
+mod agent;
+mod tui;
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
 use backends::{MockAgent, OpenAiCompatibleAgent};
+use clap::{Parser, Subcommand};
 use domain::{AgentTask, TestCase};
 use runtime::Runner;
 use serde_json::json;
+use storage::session;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
-#[command(name = "harness", version, about = "Local LLM/Agent harness")]
+#[command(name = "aster", version, about = "Local coding assistant")]
 struct Cli {
+    /// Run once and print the final response.
+    #[arg(short, long)]
+    print: bool,
+    /// Output format for non-interactive runs.
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    mode: String,
+    /// OpenAI-compatible model ID (defaults to OPENAI_MODEL).
+    #[arg(long)]
+    model: Option<String>,
+    /// Continue the most recently saved session for this directory.
+    #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+    continue_session: bool,
+    /// Open a session file.
+    #[arg(long)]
+    session: Option<PathBuf>,
+    /// Directory for session files (default: .aster/sessions).
+    #[arg(long)]
+    session_dir: Option<PathBuf>,
+    /// Do not save this session.
+    #[arg(long, conflicts_with_all = ["continue_session", "session"])]
+    no_session: bool,
+    /// Disable file and shell tools.
+    #[arg(long)]
+    no_tools: bool,
+    /// Enable only the listed tools: read, write, edit, bash.
+    #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
+    tools: Option<Vec<String>>,
+    /// Prompt text; @path includes a UTF-8 file.
+    #[arg(value_name = "MESSAGE")]
+    prompt: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Open the desktop dashboard.
+    /// Open the desktop application.
+    #[cfg(feature = "desktop")]
     Ui,
     /// Run the built-in smoke case.
     Run,
@@ -30,10 +67,12 @@ fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
 
     match cli.command {
+        #[cfg(feature = "desktop")]
         Some(Command::Ui) => ui::run(),
         Some(Command::Run) => {
             let (runner, mut events) = Runner::new(Arc::new(MockAgent));
@@ -75,20 +114,103 @@ fn main() -> Result<()> {
                         event = events.recv() => {
                             if let Ok(domain::HarnessEvent::Output { chunk, .. }) = event {
                                 print!("{chunk}");
+                                let _ = std::io::stdout().flush();
                             }
                         }
                     }
                 }
             });
+            while let Ok(event) = events.try_recv() {
+                if let domain::HarnessEvent::Output { chunk, .. } = event {
+                    print!("{chunk}");
+                }
+            }
             println!();
             if let Some(error) = result.error {
                 anyhow::bail!(error);
             }
         }
-        None => {
-            println!("Run `harness --help` for available commands.");
-        }
+        None => run_agent(cli)?,
     }
 
     Ok(())
+}
+
+fn run_agent(cli: Cli) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let dir = cli
+        .session_dir
+        .unwrap_or_else(|| cwd.join(".aster").join("sessions"));
+    let session_path = if let Some(path) = cli.session {
+        Some(path)
+    } else if cli.continue_session {
+        Some(
+            session::latest(&dir)?
+                .ok_or_else(|| anyhow::anyhow!("no saved session in {}", dir.display()))?,
+        )
+    } else {
+        None
+    };
+    let session = match &session_path {
+        Some(path) => session::Session::load(path)?,
+        None => session::Session::new(cwd.clone()),
+    };
+    let mut parts = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        if !input.is_empty() {
+            parts.push(input);
+        }
+    }
+    for part in cli.prompt {
+        if let Some(path) = part.strip_prefix('@') {
+            let content = std::fs::read_to_string(path)
+                .map_err(|error| anyhow::anyhow!("read {path}: {error}"))?;
+            parts.push(format!("File: {path}\n{content}"));
+        } else {
+            parts.push(part);
+        }
+    }
+    let prompt = parts.join("\n");
+    let one_shot = cli.print
+        || cli.mode == "json"
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal();
+    if one_shot && prompt.trim().is_empty() {
+        anyhow::bail!("a prompt or piped input is required in print mode");
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    let selected_tools = cli.tools.unwrap_or_else(|| {
+        if cli.no_tools {
+            Vec::new()
+        } else {
+            vec!["read".into(), "write".into(), "edit".into(), "bash".into()]
+        }
+    });
+    for tool in &selected_tools {
+        if !["read", "write", "edit", "bash"].contains(&tool.as_str()) {
+            anyhow::bail!("unknown tool: {tool}");
+        }
+    }
+    let agent = agent::Agent::new(
+        cli.model,
+        session,
+        (!cli.no_session).then_some(dir),
+        session_path,
+        cli.mode == "json",
+        selected_tools,
+    )?;
+    if one_shot {
+        runtime.block_on(async {
+            let mut agent = agent;
+            agent.turn(&prompt).await
+        })
+    } else {
+        tui::interactive(
+            agent,
+            runtime,
+            (!prompt.trim().is_empty()).then_some(prompt),
+        )
+    }
 }

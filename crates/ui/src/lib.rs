@@ -1,9 +1,6 @@
-//! GPUI presentation layer for Harness.
+//! Desktop application scaffold.
 
 mod app;
-mod components;
-mod dashboard;
-mod events;
 mod theme;
 
 pub use app::run;

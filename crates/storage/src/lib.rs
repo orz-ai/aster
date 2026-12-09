@@ -5,6 +5,8 @@ use domain::RunResult;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
+pub mod session;
+
 pub async fn append_jsonl(path: impl AsRef<Path>, result: &RunResult) -> anyhow::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)

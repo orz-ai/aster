@@ -1,0 +1,105 @@
+use anyhow::{bail, Context, Result};
+use domain::OutputHandler;
+use futures_util::StreamExt;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+pub async fn read_message(
+    response: reqwest::Response,
+    on_output: &OutputHandler,
+) -> Result<(Map<String, Value>, bool)> {
+    let is_stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if !is_stream {
+        let value: Value = response
+            .json()
+            .await
+            .context("invalid model response JSON")?;
+        let message = value
+            .pointer("/choices/0/message")
+            .and_then(Value::as_object)
+            .context("model response has no assistant message")?
+            .clone();
+        return Ok((message, false));
+    }
+    let mut stream = response.bytes_stream();
+    let mut pending = Vec::new();
+    let mut text = String::new();
+    let mut calls = BTreeMap::<u64, ToolCall>::new();
+    let mut done = false;
+    while let Some(chunk) = stream.next().await {
+        pending.extend_from_slice(&chunk.context("read model stream")?);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let line = std::str::from_utf8(&line)
+                .context("invalid UTF-8 in model stream")?
+                .trim();
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                done = true;
+                break;
+            }
+            let event: Value = serde_json::from_str(data).context("invalid model stream event")?;
+            if let Some(error) = event.get("error") {
+                bail!("model stream error: {error}");
+            }
+            let delta = &event["choices"][0]["delta"];
+            if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                text.push_str(content);
+                on_output(content.to_owned());
+            }
+            if let Some(items) = delta.get("tool_calls").and_then(Value::as_array) {
+                for item in items {
+                    let index = item
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .context("tool delta missing index")?;
+                    let call = calls.entry(index).or_default();
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        call.id.push_str(id);
+                    }
+                    if let Some(name) = item.pointer("/function/name").and_then(Value::as_str) {
+                        call.name.push_str(name);
+                    }
+                    if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str)
+                    {
+                        call.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        bail!("model stream ended before [DONE]");
+    }
+    let mut message = Map::new();
+    message.insert("role".into(), json!("assistant"));
+    message.insert(
+        "content".into(),
+        if text.is_empty() {
+            Value::Null
+        } else {
+            json!(text)
+        },
+    );
+    if !calls.is_empty() {
+        message.insert("tool_calls".into(), Value::Array(calls.into_values().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect()));
+    }
+    Ok((message, true))
+}
