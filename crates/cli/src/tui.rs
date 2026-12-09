@@ -16,7 +16,7 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
@@ -990,18 +990,39 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let input_width = area.width.saturating_sub(6).max(1) as usize;
+    let home = app.messages.is_empty() && !app.busy;
+    let input_width = if home { area.width.min(76) } else { area.width }
+        .saturating_sub(6)
+        .max(1) as usize;
     let input_lines = wrapped(&app.input, input_width);
     let input_height = (input_lines.len() as u16 + 2)
         .clamp(3, 7)
         .min(area.height.saturating_sub(3));
-    let layout = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(1),
-        Constraint::Length(input_height),
-        Constraint::Length(1),
-    ])
-    .split(area);
+    let layout: [Rect; 4] = if home {
+        let width = area.width.min(76);
+        let x = area.x + area.width.saturating_sub(width) / 2;
+        let available = area.height.saturating_sub(1);
+        let input_height = input_height.min(available);
+        let gap = u16::from(available > input_height + 2);
+        let logo_height = 8.min(available.saturating_sub(input_height + gap));
+        let group_height = logo_height + gap + input_height;
+        let top = area.y + available.saturating_sub(group_height) / 2;
+        [
+            Rect::new(area.x, area.y, 0, 0),
+            Rect::new(x, top, width, logo_height),
+            Rect::new(x, top + logo_height + gap, width, input_height),
+            Rect::new(area.x, area.y + available, area.width, area.height.min(1)),
+        ]
+    } else {
+        let chunks = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(input_height),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        [chunks[0], chunks[1], chunks[2], chunks[3]]
+    };
     let accent = Color::Rgb(104, 185, 165);
     let muted = Color::Rgb(130, 140, 145);
     let title = Line::from(vec![
@@ -1013,29 +1034,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Span::raw("    "),
         Span::styled(&app.cwd, Style::default().fg(muted)),
     ]);
-    frame.render_widget(
-        Paragraph::new(title).block(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ),
-        layout[0],
-    );
+    if !home {
+        frame.render_widget(
+            Paragraph::new(title).block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            ),
+            layout[0],
+        );
+    }
     let width = layout[1].width.saturating_sub(4).max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
-    if app.messages.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  你好，我是 aster。",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            "  描述任务，或输入 /help 查看命令。",
-            Style::default().fg(muted),
-        )));
-    }
     for message in &app.messages {
         let (label, color) = match message.role {
             Role::User => ("› 你", accent),
@@ -1075,16 +1085,56 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .len()
         .saturating_sub(visible)
         .saturating_sub(app.scroll.offset);
-    frame.render_widget(
-        Paragraph::new(
-            lines
-                .into_iter()
-                .skip(start)
-                .take(visible)
-                .collect::<Vec<_>>(),
-        ),
-        layout[1],
-    );
+    if home {
+        let detailed_logo = layout[1].width >= 48 && layout[1].height >= 7;
+        let logo = if detailed_logo {
+            vec![
+                r"      ___   _____ ______ ______ ____  ",
+                r"     /   | / ___//_  __// ____// __ \ ",
+                r"    / /| | \__ \  / /  / __/  / /_/ / ",
+                r"   / ___ |___/ / / /  / /___ / _, _/  ",
+                r"  /_/  |_/____/ /_/  /_____//_/ |_|   ",
+                "   ░░   ░░░░░  ░░░  ░░░░░  ░░  ░░  ",
+                "",
+                "你的本地编程助手",
+            ]
+        } else {
+            vec!["Aster", "", "描述任务，或输入 / 查看命令"]
+        };
+        let logo_width = logo.iter().map(|line| line.width()).max().unwrap_or(0);
+        let logo = logo
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| {
+                Line::styled(
+                    if detailed_logo && index < 6 {
+                        format!("{line:<logo_width$}")
+                    } else {
+                        line.to_owned()
+                    },
+                    if detailed_logo && index == 5 {
+                        Style::default().fg(Color::Rgb(48, 95, 84))
+                    } else if index < 7 {
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(muted)
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(logo).alignment(Alignment::Center), layout[1]);
+    } else {
+        frame.render_widget(
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .skip(start)
+                    .take(visible)
+                    .collect::<Vec<_>>(),
+            ),
+            layout[1],
+        );
+    }
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
@@ -1482,10 +1532,38 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect::<String>();
-        assert!(screen.contains("aster"));
+        assert!(screen.contains("___"));
         assert!(screen.contains("test-model"));
         assert!(screen.contains('你'));
         assert!(screen.contains('好'));
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
+        let input_row = rows.iter().position(|row| row.contains('输')).unwrap();
+        assert!(logo_row < input_row);
+        for (width, height) in [(30, 12), (12, 5)] {
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            small.draw(|f| draw(f, &mut app)).unwrap();
+        }
+        let (sender, receiver) = mpsc::channel();
+        app.submit(&sender).unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(Command::Run(text)) if text == "你好"));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let top: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .take(80)
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(top.contains("aster"));
+        assert!(app.busy);
     }
     #[test]
     fn wraps_wide_characters_by_display_width() {
