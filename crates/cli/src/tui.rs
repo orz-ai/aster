@@ -132,6 +132,7 @@ struct App {
     config: Config,
     provider_form: Option<ProviderForm>,
     model_picker: Option<ModelPicker>,
+    slash_selected: usize,
 }
 
 #[derive(Default)]
@@ -184,6 +185,7 @@ impl App {
             config: agent.config().clone(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         }
     }
 
@@ -249,6 +251,52 @@ impl App {
         });
     }
 
+    fn slash_matches(&self) -> Vec<&'static (&'static str, &'static str)> {
+        if !self.input.starts_with('/') || self.input.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        SLASH_COMMANDS
+            .iter()
+            .filter(|(command, _)| command.starts_with(&self.input))
+            .collect()
+    }
+
+    fn reset_slash_selection(&mut self) {
+        self.slash_selected = self
+            .slash_matches()
+            .iter()
+            .position(|(command, _)| *command == self.input)
+            .unwrap_or(0);
+    }
+
+    fn move_slash_selection(&mut self, down: bool) -> bool {
+        let count = self.slash_matches().len();
+        if count == 0 {
+            return false;
+        }
+        self.slash_selected = if down {
+            (self.slash_selected + 1).min(count - 1)
+        } else {
+            self.slash_selected.saturating_sub(1)
+        };
+        true
+    }
+
+    fn complete_slash_selection(&mut self) -> bool {
+        let selected = self
+            .slash_matches()
+            .get(self.slash_selected)
+            .map(|(command, _)| *command);
+        if let Some(command) = selected {
+            self.input = command.to_owned();
+            self.cursor = self.input.len();
+            self.reset_slash_selection();
+            true
+        } else {
+            false
+        }
+    }
+
     fn save_provider(&mut self, form: &ProviderForm) -> Result<()> {
         let name = form.fields[0].trim().to_owned();
         if self
@@ -300,6 +348,7 @@ impl App {
         }
         self.input.clear();
         self.cursor = 0;
+        self.slash_selected = 0;
         self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
@@ -735,6 +784,7 @@ pub fn interactive(
                 app.input
                     .insert_str(app.cursor, &text.replace("\r\n", "\n"));
                 app.cursor += text.replace("\r\n", "\n").len();
+                app.reset_slash_selection();
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -880,18 +930,19 @@ pub fn interactive(
                     continue;
                 }
                 match key.code {
-                    KeyCode::Tab if app.input.starts_with('/') && !app.input.contains(' ') => {
-                        if let Some((command, _)) = SLASH_COMMANDS
-                            .iter()
-                            .find(|(command, _)| command.starts_with(&app.input))
-                        {
-                            app.input = (*command).to_string();
-                            app.cursor = app.input.len();
-                        }
+                    KeyCode::Tab => {
+                        app.complete_slash_selection();
+                    }
+                    KeyCode::Up => {
+                        app.move_slash_selection(false);
+                    }
+                    KeyCode::Down => {
+                        app.move_slash_selection(true);
                     }
                     KeyCode::Esc if !app.input.is_empty() => {
                         app.input.clear();
                         app.cursor = 0;
+                        app.reset_slash_selection();
                     }
                     KeyCode::Enter
                         if key
@@ -900,9 +951,10 @@ pub fn interactive(
                     {
                         app.input.insert(app.cursor, '\n');
                         app.cursor += 1;
+                        app.reset_slash_selection();
                     }
                     KeyCode::Enter => {
-                        // 回车提交消息到列表和后台
+                        app.complete_slash_selection();
                         if app.submit(&command_tx)? {
                             break;
                         }
@@ -914,6 +966,7 @@ pub fn interactive(
                     {
                         app.input.insert(app.cursor, ch);
                         app.cursor += ch.len_utf8();
+                        app.reset_slash_selection();
                     }
                     KeyCode::Backspace if app.cursor > 0 => {
                         let prev = app.input[..app.cursor]
@@ -923,11 +976,13 @@ pub fn interactive(
                             .0;
                         app.input.drain(prev..app.cursor);
                         app.cursor = prev;
+                        app.reset_slash_selection();
                     }
                     KeyCode::Delete if app.cursor < app.input.len() => {
                         let end =
                             app.cursor + app.input[app.cursor..].chars().next().unwrap().len_utf8();
                         app.input.drain(app.cursor..end);
+                        app.reset_slash_selection();
                     }
                     KeyCode::Left if app.cursor > 0 => {
                         app.cursor = app.input[..app.cursor]
@@ -1206,10 +1261,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         && app.provider_form.is_none()
         && !app.help
     {
-        let matches: Vec<_> = SLASH_COMMANDS
-            .iter()
-            .filter(|(command, _)| command.starts_with(&app.input))
-            .collect();
+        let matches = app.slash_matches();
         if !matches.is_empty() {
             let height = (matches.len() as u16 + 2).min(layout[1].height);
             let popup = Rect::new(
@@ -1219,15 +1271,36 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 height,
             );
             frame.render_widget(Clear, popup);
+            let visible = height.saturating_sub(2) as usize;
+            let start = app.slash_selected.saturating_add(1).saturating_sub(visible);
             let lines: Vec<_> = matches
                 .iter()
-                .map(|(command, description)| Line::from(format!("{command:<12} {description}")))
+                .enumerate()
+                .skip(start)
+                .take(visible)
+                .map(|(index, (command, description))| {
+                    Line::styled(
+                        format!(
+                            "{} {command:<12} {description}",
+                            if index == app.slash_selected {
+                                "›"
+                            } else {
+                                " "
+                            }
+                        ),
+                        if index == app.slash_selected {
+                            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        },
+                    )
+                })
                 .collect();
             frame.render_widget(
                 Paragraph::new(lines)
                     .block(
                         Block::default()
-                            .title(" 命令 · Tab 补全 ")
+                            .title(" ↑↓ 选择 · Enter 执行 · Tab 补全 ")
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(accent)),
                     )
@@ -1422,6 +1495,7 @@ mod tests {
             picker: None,
             config: Config::default(),
             model_picker: None,
+            slash_selected: 0,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1490,6 +1564,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1523,6 +1598,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1550,6 +1626,31 @@ mod tests {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|f| draw(f, &mut app)).unwrap();
         }
+        app.input = "/".into();
+        app.cursor = 1;
+        app.reset_slash_selection();
+        for _ in 0..SLASH_COMMANDS.len() {
+            assert!(app.move_slash_selection(true));
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let menu: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(menu.contains("/quit"));
+        assert!(app.complete_slash_selection());
+        assert_eq!(app.input, "/quit");
+        app.input = "/session".into();
+        app.reset_slash_selection();
+        assert!(app.complete_slash_selection());
+        assert_eq!(app.input, "/session");
+        app.input = "/providers delete example".into();
+        assert!(!app.complete_slash_selection());
+        app.input = "你好".into();
+        app.cursor = app.input.len();
         let (sender, receiver) = mpsc::channel();
         app.submit(&sender).unwrap();
         assert!(matches!(receiver.try_recv(), Ok(Command::Run(text)) if text == "你好"));
@@ -1588,6 +1689,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -1627,6 +1729,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -1662,6 +1765,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -1712,6 +1816,7 @@ mod tests {
             config: Config::default(),
             provider_form: None,
             model_picker: None,
+            slash_selected: 0,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);
