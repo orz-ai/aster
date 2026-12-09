@@ -1,4 +1,7 @@
+mod responses;
 mod streaming;
+
+pub use responses::ResponsesProvider;
 
 use async_trait::async_trait;
 use domain::{

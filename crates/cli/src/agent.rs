@@ -47,22 +47,24 @@ impl Agent {
             .as_ref()
             .and_then(|result| result.as_ref().err())
             .map(|error| format!("{error:#}"));
-        let provider = match selected_provider {
+        let fallback_model = model
+            .clone()
+            .or_else(|| std::env::var("OPENAI_MODEL").ok())
+            .unwrap_or_else(|| "未配置模型".into());
+        let provider: Arc<dyn domain::ModelProvider> = match selected_provider {
             Some(Ok(provider)) => provider,
-            _ => OpenAiProvider::from_env(model)?,
+            _ => Arc::new(OpenAiProvider::from_env(model)?),
         };
         let model = if let Some(error) = &selection_error {
             format!("配置失效: {error}")
         } else {
-            provider.model().to_owned()
+            selection
+                .as_ref()
+                .map(|s| s.model.clone())
+                .unwrap_or(fallback_model)
         };
-        let mut inner = CodingAgent::new(
-            Arc::new(provider),
-            session,
-            session_dir,
-            session_path,
-            selected_tools,
-        );
+        let mut inner =
+            CodingAgent::new(provider, session, session_dir, session_path, selected_tools);
         inner.set_event_handler(terminal_events(json_mode, None));
         if let Some(selection) = &selection {
             inner.session.model_selection = Some(serde_json::to_value(selection)?);
@@ -151,7 +153,7 @@ impl Agent {
     pub fn select_model(&mut self, selection: Selection) -> Result<()> {
         let provider = provider_for(&self.config, &selection)?;
         self.inner
-            .set_provider(Arc::new(provider), serde_json::to_value(&selection)?)?;
+            .set_provider(provider, serde_json::to_value(&selection)?)?;
         self.model = format!(
             "{} / {}",
             self.config.resolve(&selection)?.name,
@@ -166,18 +168,28 @@ impl Agent {
     }
 }
 
-pub(crate) fn provider_for(config: &Config, selection: &Selection) -> Result<OpenAiProvider> {
+pub(crate) fn provider_for(
+    config: &Config,
+    selection: &Selection,
+) -> Result<Arc<dyn domain::ModelProvider>> {
     let info = config.resolve(selection)?;
+    if info.kind == providers::ProviderKind::Chatgpt {
+        crate::chatgpt::check_credentials(&info.id)?;
+        return Ok(Arc::new(crate::chatgpt::ChatgptProvider {
+            id: info.id.clone(),
+            model: selection.model.clone(),
+        }));
+    }
     let key = if info.has_key {
         Some(providers::get_key(&info.id)?)
     } else {
         None
     };
-    Ok(OpenAiProvider::new(
+    Ok(Arc::new(OpenAiProvider::new(
         selection.model.clone(),
         info.base_url.clone(),
         key,
-    )?)
+    )?))
 }
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {

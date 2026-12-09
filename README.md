@@ -82,17 +82,22 @@ records that older Aster versions cannot read. Interactive commands include
 `/session` for current session information, `/new`, `/help`, and `/exit`.
 Type `/` to see available commands; Tab completes a matching command.
 The session picker accepts a search query, arrow keys, Enter, and Escape.
-Use `/connect` to add an OpenAI Chat Completions-compatible provider. Enter its
-name, Base URL, comma-separated model IDs, and optional API key; `/connect NAME`
-edits an existing provider. `/providers` lists providers and `/providers delete
+Use `/connect` to choose **Custom** or **Continue with ChatGPT**. Custom adds
+an OpenAI Chat Completions-compatible provider. Continue with ChatGPT opens the
+browser for OpenAI authorization, fetches available models, and uses the
+Responses API. `/connect NAME` edits a custom provider or reauthorizes a saved
+ChatGPT account. `/providers` lists providers and `/providers delete
 NAME` removes one. `/models` selects the current session's model; Shift+D sets
 the selected model as the default for new sessions. `/settings` shows the active
 and default models. In the provider form, Ctrl+A clears a field and Ctrl+K in
-the API key field removes an existing credential.
+the API key field removes an existing credential. If the account was authorized
+but the model list could not be fetched, restore network access and run
+`/refresh-models`, then `/models`.
 
 Provider configuration is saved to `~/.aster/providers.json` (override the
-directory with `ASTER_HOME`); on Windows API keys are stored separately in
-Windows Credential Manager. Key persistence is not yet supported on other
+directory with `ASTER_HOME`); on Windows API keys and ChatGPT credentials are
+stored separately in Windows Credential Manager. ChatGPT sign-in and key
+persistence are not yet supported on other
 platforms; environment variables remain available there. Session logs contain
 provider IDs and model IDs, never API keys. Explicit `--model` overrides the
 model for the invocation; otherwise a restored session's selection takes

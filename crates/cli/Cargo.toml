@@ -34,6 +34,11 @@ uuid.workspace = true
 serde.workspace = true
 dirs = "6"
 url = "2"
+async-trait.workspace = true
+reqwest.workspace = true
+ring = "0.17"
+base64 = "0.22"
+fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }

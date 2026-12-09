@@ -32,6 +32,9 @@ pub enum UiEvent {
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
+    ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
+    ModelsRefreshed(Result<(Config, String), String>),
+    Notice(String),
 }
 
 enum Command {
@@ -40,6 +43,9 @@ enum Command {
     Switch(PathBuf),
     SelectModel(Selection),
     ReloadConfig,
+    ChatgptLogin(Option<String>),
+    DeleteChatgpt(String),
+    RefreshModels,
 }
 
 struct ProviderForm {
@@ -83,6 +89,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "添加或编辑服务商"),
     ("/providers", "管理服务商"),
     ("/models", "选择模型"),
+    ("/refresh-models", "刷新 ChatGPT 模型列表"),
     ("/settings", "查看配置"),
     ("/new", "新建会话"),
     ("/clear", "新建会话"),
@@ -133,6 +140,7 @@ struct App {
     provider_form: Option<ProviderForm>,
     model_picker: Option<ModelPicker>,
     slash_selected: usize,
+    connect_picker: Option<usize>,
 }
 
 #[derive(Default)]
@@ -186,6 +194,7 @@ impl App {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         }
     }
 
@@ -318,7 +327,9 @@ impl App {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            model_labels: Default::default(),
             has_key: !key.is_empty() || (form.had_key && !form.clear_key),
+            kind: providers::ProviderKind::Custom,
         };
         providers::validate(&provider)?;
         if !key.is_empty() {
@@ -370,10 +381,18 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "尚未保存".into())
             ));
-        } else if prompt == "/connect" || prompt.starts_with("/connect ") {
+        } else if prompt == "/connect" {
+            self.connect_picker = Some(0);
+        } else if prompt.starts_with("/connect ") {
             let name = prompt.strip_prefix("/connect ").unwrap_or("").trim();
             let existing = self.config.providers.iter().find(|p| p.name == name);
-            if !name.is_empty() && existing.is_none() {
+            if let Some(provider) =
+                existing.filter(|provider| provider.kind == providers::ProviderKind::Chatgpt)
+            {
+                sender.send(Command::ChatgptLogin(Some(provider.id.clone())))?;
+                self.busy = true;
+                self.notice("正在浏览器中重新授权 ChatGPT。".into());
+            } else if !name.is_empty() && existing.is_none() {
                 self.notice(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
             } else {
                 self.provider_form = Some(match existing {
@@ -407,6 +426,10 @@ impl App {
                     },
                 });
             }
+        } else if prompt == "/refresh-models" {
+            self.busy = true;
+            sender.send(Command::RefreshModels)?;
+            self.notice("正在刷新 ChatGPT 模型列表…".into());
         } else if prompt == "/models" || prompt == "/model" {
             let items = self
                 .config
@@ -415,7 +438,7 @@ impl App {
                 .flat_map(|p| {
                     p.models.iter().map(move |m| {
                         (
-                            format!("{} / {}", p.name, m),
+                            format!("{} / {}", p.name, p.model_labels.get(m).unwrap_or(m)),
                             Selection {
                                 provider_id: p.id.clone(),
                                 model: m.clone(),
@@ -479,7 +502,13 @@ impl App {
                         self.config = updated;
                         sender.send(Command::ReloadConfig)?;
                         if provider.has_key {
-                            if let Err(error) = providers::delete_key(&provider.id) {
+                            let removal = if provider.kind == providers::ProviderKind::Chatgpt {
+                                sender.send(Command::DeleteChatgpt(provider.id.clone()))?;
+                                Ok(())
+                            } else {
+                                providers::delete_key(&provider.id)
+                            };
+                            if let Err(error) = removal {
                                 self.notice(format!("服务商已删除，但凭证删除失败: {error:#}"));
                             }
                         }
@@ -554,6 +583,42 @@ impl App {
                     Err(error) => self.notice(format!("切换模型失败: {error}")),
                 }
             }
+            UiEvent::ChatgptLogin(result) => {
+                self.busy = false;
+                self.messages.retain(|message| {
+                    !(message.role == Role::Notice
+                        && (message.text == "正在浏览器中登录 ChatGPT，请完成授权。"
+                            || message.text == "正在浏览器中重新授权 ChatGPT。"))
+                });
+                match result {
+                    Ok((config, model, warning)) => {
+                        self.config = config;
+                        if let Some(model) = model {
+                            self.model = model.clone();
+                            self.notice(format!(
+                                "ChatGPT 登录成功，当前模型: {model}。输入 /models 可切换。"
+                            ));
+                        } else if let Some(warning) = warning {
+                            self.notice(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后输入 /refresh-models。"));
+                        }
+                    }
+                    Err(error) => self.notice(format!("ChatGPT 登录失败: {error}")),
+                }
+            }
+            UiEvent::ModelsRefreshed(result) => {
+                self.busy = false;
+                self.messages.retain(|message| {
+                    !(message.role == Role::Notice && message.text == "正在刷新 ChatGPT 模型列表…")
+                });
+                match result {
+                    Ok((config, message)) => {
+                        self.config = config;
+                        self.notice(format!("{message}\n输入 /models 选择模型。"));
+                    }
+                    Err(error) => self.notice(format!("刷新模型失败: {error}")),
+                }
+            }
+            UiEvent::Notice(text) => self.notice(text),
             UiEvent::Delta(text) => {
                 if self
                     .messages
@@ -736,6 +801,42 @@ pub fn interactive(
                         .map_err(|e| format!("{e:#}"));
                     let _ = event_tx.send(UiEvent::ModelChanged(result));
                 }
+                Command::ChatgptLogin(account_id) => {
+                    let result = runtime
+                        .block_on(crate::chatgpt::login(account_id))
+                        .and_then(|outcome| {
+                            agent.reload_config()?;
+                            let model = if let Some(selection) = outcome.selection {
+                                agent.select_model(selection)?;
+                                Some(agent.model().to_owned())
+                            } else {
+                                None
+                            };
+                            Ok((agent.config().clone(), model, outcome.warning))
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = event_tx.send(UiEvent::ChatgptLogin(result));
+                }
+                Command::RefreshModels => {
+                    let result = runtime
+                        .block_on(crate::chatgpt::refresh_models())
+                        .and_then(|message| {
+                            agent.reload_config()?;
+                            Ok((agent.config().clone(), message))
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = event_tx.send(UiEvent::ModelsRefreshed(result));
+                }
+                Command::DeleteChatgpt(id) => {
+                    let revoked = runtime.block_on(crate::chatgpt::revoke(&id));
+                    let deleted = crate::chatgpt::delete_credentials(&id);
+                    let message = match (revoked,deleted) {
+                        (Ok(()),Ok(())) => "ChatGPT 授权已撤销，本地凭证已删除。".to_owned(),
+                        (Err(_),Ok(())) => "本地凭证已删除，但未能确认远程授权已撤销；可在 ChatGPT 设置中断开连接。".to_owned(),
+                        (_,Err(error)) => format!("删除本地凭证失败: {error:#}"),
+                    };
+                    let _ = event_tx.send(UiEvent::Notice(message));
+                }
                 Command::Run(prompt) => {
                     let result = runtime
                         .block_on(agent.turn(&prompt))
@@ -795,6 +896,39 @@ pub fn interactive(
                 if app.help {
                     if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
                         app.help = false;
+                    }
+                    continue;
+                }
+                if let Some(selected) = &mut app.connect_picker {
+                    match key.code {
+                        KeyCode::Esc => app.connect_picker = None,
+                        KeyCode::Up => *selected = selected.saturating_sub(1),
+                        KeyCode::Down => *selected = (*selected + 1).min(1),
+                        KeyCode::Enter => {
+                            let selected = *selected;
+                            app.connect_picker = None;
+                            if selected == 0 {
+                                app.provider_form = Some(ProviderForm {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    fields: [
+                                        String::new(),
+                                        "https://api.openai.com/v1".into(),
+                                        String::new(),
+                                        String::new(),
+                                    ],
+                                    field: 0,
+                                    editing: false,
+                                    had_key: false,
+                                    clear_key: false,
+                                    error: None,
+                                });
+                            } else {
+                                command_tx.send(Command::ChatgptLogin(None))?;
+                                app.busy = true;
+                                app.notice("正在浏览器中登录 ChatGPT，请完成授权。".into());
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -1005,7 +1139,8 @@ pub fn interactive(
                 if !app.help
                     && app.picker.is_none()
                     && app.provider_form.is_none()
-                    && app.model_picker.is_none() =>
+                    && app.model_picker.is_none()
+                    && app.connect_picker.is_none() =>
             {
                 handle_mouse(&mut app, mouse.kind)
             }
@@ -1259,6 +1394,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         && app.picker.is_none()
         && app.model_picker.is_none()
         && app.provider_form.is_none()
+        && app.connect_picker.is_none()
         && !app.help
     {
         let matches = app.slash_matches();
@@ -1310,10 +1446,42 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if app.help {
-        let area = centered(60, 10, area);
+        let area = centered(60, 12, area);
         frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)), area);
+    }
+    if let Some(selected) = app.connect_picker {
+        let popup = centered(58, 8, area);
+        frame.render_widget(Clear, popup);
+        let choices = ["Custom", "Continue with ChatGPT"];
+        let mut lines = vec![Line::from("")];
+        for (index, label) in choices.iter().enumerate() {
+            lines.push(Line::styled(
+                format!("  {} {}", if index == selected { "›" } else { " " }, label),
+                if index == selected {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                },
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            "  ↑↓ 选择 · Enter 确认 · Esc 返回",
+            Style::default().fg(muted),
+        ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" 连接服务商 ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(accent)),
+                )
+                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+            popup,
+        );
     }
     if let Some(picker) = &app.picker {
         let area = centered(76, 18, area);
@@ -1496,6 +1664,7 @@ mod tests {
             config: Config::default(),
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1565,6 +1734,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1599,6 +1769,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1649,9 +1820,24 @@ mod tests {
         assert_eq!(app.input, "/session");
         app.input = "/providers delete example".into();
         assert!(!app.complete_slash_selection());
+        let (sender, receiver) = mpsc::channel();
+        app.input = "/connect".into();
+        app.cursor = app.input.len();
+        app.submit(&sender).unwrap();
+        assert_eq!(app.connect_picker, Some(0));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let choices: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(choices.contains("Custom"));
+        assert!(choices.contains("Continue with ChatGPT"));
+        app.connect_picker = None;
         app.input = "你好".into();
         app.cursor = app.input.len();
-        let (sender, receiver) = mpsc::channel();
         app.submit(&sender).unwrap();
         assert!(matches!(receiver.try_recv(), Ok(Command::Run(text)) if text == "你好"));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -1690,6 +1876,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -1730,6 +1917,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -1766,6 +1954,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -1817,6 +2006,7 @@ mod tests {
             provider_form: None,
             model_picker: None,
             slash_selected: 0,
+            connect_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);

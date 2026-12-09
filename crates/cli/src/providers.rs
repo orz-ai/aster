@@ -8,7 +8,19 @@ pub struct Provider {
     pub name: String,
     pub base_url: String,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_labels: std::collections::HashMap<String, String>,
     pub has_key: bool,
+    #[serde(default)]
+    pub kind: ProviderKind,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    Custom,
+    Chatgpt,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,7 +50,7 @@ impl Config {
     pub fn load() -> Result<Self> {
         Self::load_from(&Self::path()?)
     }
-    fn load_from(path: &Path) -> Result<Self> {
+    pub(crate) fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -47,7 +59,7 @@ impl Config {
     pub fn save(&self) -> Result<()> {
         self.save_to(&Self::path()?)
     }
-    fn save_to(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save_to(&self, path: &Path) -> Result<()> {
         let parent = path.parent().context("无效的配置路径")?;
         std::fs::create_dir_all(parent)?;
         let temp = parent.join(format!("providers-{}.tmp", uuid::Uuid::new_v4()));
@@ -147,7 +159,9 @@ mod tests {
                 name: "测试".into(),
                 base_url: "https://example.com/v1".into(),
                 models: vec!["m".into()],
+                model_labels: Default::default(),
                 has_key: true,
+                kind: ProviderKind::Custom,
             }],
             default: Some(Selection {
                 provider_id: "test".into(),

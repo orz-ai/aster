@@ -1,4 +1,5 @@
 mod agent;
+mod chatgpt;
 mod markdown;
 mod providers;
 mod tui;
@@ -101,14 +102,10 @@ fn main() -> Result<()> {
                 }
                 agent::provider_for(&config, &selection)?
             } else {
-                OpenAiProvider::from_env(cli.model)?
+                Arc::new(OpenAiProvider::from_env(cli.model)?)
             };
             let selected_tools = select_tools(cli.tools, cli.no_tools)?;
-            let agent = CodingAgentRunner::new(
-                Arc::new(provider),
-                std::env::current_dir()?,
-                selected_tools,
-            );
+            let agent = CodingAgentRunner::new(provider, std::env::current_dir()?, selected_tools);
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),
