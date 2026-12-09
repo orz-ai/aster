@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use backends::{MockAgent, OpenAiCompatibleAgent, OpenAiProvider};
+use backends::{MockAgent, OpenAiProvider};
 use clap::{Parser, Subcommand};
 use domain::{AgentTask, TestCase};
-use runtime::Runner;
+use runtime::{CodingAgentRunner, Runner};
 use serde_json::json;
 use storage::session;
 use tracing_subscriber::EnvFilter;
@@ -103,7 +103,12 @@ fn main() -> Result<()> {
             } else {
                 OpenAiProvider::from_env(cli.model)?
             };
-            let agent = OpenAiCompatibleAgent::new(provider)?;
+            let selected_tools = select_tools(cli.tools, cli.no_tools)?;
+            let agent = CodingAgentRunner::new(
+                Arc::new(provider),
+                std::env::current_dir()?,
+                selected_tools,
+            );
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),
@@ -123,18 +128,13 @@ fn main() -> Result<()> {
                     tokio::select! {
                         result = &mut run => break result,
                         event = events.recv() => {
-                            if let Ok(domain::HarnessEvent::Output { chunk, .. }) = event {
-                                print!("{chunk}");
-                                let _ = std::io::stdout().flush();
-                            }
+                            if let Ok(event) = event { print_harness_event(event); }
                         }
                     }
                 }
             });
             while let Ok(event) = events.try_recv() {
-                if let domain::HarnessEvent::Output { chunk, .. } = event {
-                    print!("{chunk}");
-                }
+                print_harness_event(event);
             }
             println!();
             if let Some(error) = result.error {
@@ -192,18 +192,7 @@ fn run_agent(cli: Cli) -> Result<()> {
         anyhow::bail!("a prompt or piped input is required in print mode");
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    let selected_tools = cli.tools.unwrap_or_else(|| {
-        if cli.no_tools {
-            Vec::new()
-        } else {
-            vec!["read".into(), "write".into(), "edit".into(), "bash".into()]
-        }
-    });
-    for tool in &selected_tools {
-        if !["read", "write", "edit", "bash"].contains(&tool.as_str()) {
-            anyhow::bail!("unknown tool: {tool}");
-        }
-    }
+    let selected_tools = select_tools(cli.tools, cli.no_tools)?;
     let agent = agent::Agent::new(
         cli.model,
         session,
@@ -223,5 +212,46 @@ fn run_agent(cli: Cli) -> Result<()> {
             runtime,
             (!prompt.trim().is_empty()).then_some(prompt),
         )
+    }
+}
+
+fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String>> {
+    let selected = tools.unwrap_or_else(|| {
+        if no_tools {
+            Vec::new()
+        } else {
+            vec!["read".into(), "write".into(), "edit".into(), "bash".into()]
+        }
+    });
+    for tool in &selected {
+        if !["read", "write", "edit", "bash"].contains(&tool.as_str()) {
+            anyhow::bail!("unknown tool: {tool}");
+        }
+    }
+    Ok(selected)
+}
+
+fn print_harness_event(event: domain::HarnessEvent) {
+    match event {
+        domain::HarnessEvent::Output { chunk, .. } => {
+            print!("{chunk}");
+            let _ = std::io::stdout().flush();
+        }
+        domain::HarnessEvent::Agent {
+            event: domain::AgentEvent::ToolStart {
+                name, arguments, ..
+            },
+            ..
+        } => eprintln!("\n▶ {name}: {arguments}"),
+        domain::HarnessEvent::Agent {
+            event:
+                domain::AgentEvent::ToolEnd {
+                    error: true,
+                    output,
+                    ..
+                },
+            ..
+        } => eprintln!("{output}"),
+        _ => {}
     }
 }

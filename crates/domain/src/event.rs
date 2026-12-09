@@ -12,6 +12,10 @@ pub enum HarnessEvent {
         run_id: RunId,
         chunk: String,
     },
+    Agent {
+        run_id: RunId,
+        event: AgentEvent,
+    },
     RunFinished(RunResult),
     Log {
         run_id: Option<RunId>,
@@ -20,7 +24,7 @@ pub enum HarnessEvent {
 }
 
 /// Presentation-independent events from an interactive agent turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
     TextDelta(String),
     AssistantMessage {

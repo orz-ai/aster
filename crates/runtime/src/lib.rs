@@ -10,9 +10,11 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod agent;
+pub mod coding_runner;
 pub mod tools;
 
 pub use agent::{AgentEventHandler, CodingAgent};
+pub use coding_runner::CodingAgentRunner;
 
 pub struct Runner {
     agent: Arc<dyn AgentRunner>,
@@ -70,17 +72,34 @@ impl Runner {
 
         let event_sender = self.events.clone();
         let output_run_id = run_id;
-        let on_output = Arc::new(move |chunk| {
-            let _ = event_sender.send(HarnessEvent::Output {
-                run_id: output_run_id,
-                chunk,
-            });
+        let on_event = Arc::new(move |event: domain::AgentEvent| {
+            let text = match &event {
+                domain::AgentEvent::TextDelta(text) => Some(text.clone()),
+                domain::AgentEvent::AssistantMessage {
+                    text,
+                    streamed: false,
+                    ..
+                } if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            };
+            if let Some(chunk) = text {
+                let _ = event_sender.send(HarnessEvent::Output {
+                    run_id: output_run_id,
+                    chunk,
+                });
+            }
+            if !matches!(event, domain::AgentEvent::TextDelta(_)) {
+                let _ = event_sender.send(HarnessEvent::Agent {
+                    run_id: output_run_id,
+                    event,
+                });
+            }
         });
         let mut task = task;
         task.run_id = run_id;
         let result = timeout(
             Duration::from_millis(timeout_ms),
-            self.agent.run(task.clone(), on_output),
+            self.agent.run_with_events(task.clone(), on_event),
         )
         .await;
         let (status, output, error) = match result {

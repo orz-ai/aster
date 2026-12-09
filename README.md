@@ -6,14 +6,18 @@ Rust workspace for a local LLM/Agent harness.
 
 - `domain`: domain models and extension traits. It has no UI or runtime dependency.
 - `runtime`: agent/tool execution, run timeouts, events, and evaluation.
-- `backends`: model providers and agent adapters.
+- `backends`: model providers and the mock agent.
 - `storage`: JSONL run results and conversation sessions.
 - `ui`: GPUI desktop application scaffold.
 - `cli`: command-line entry point for local runs and CI.
 
 The interactive path is `cli → runtime → domain::ModelProvider`, with the
 OpenAI-compatible implementation in `backends` and session files handled by
-`storage`. Both the interactive CLI and `ask` use the same provider. The runtime
+`storage`. Both the interactive CLI and `ask` use `CodingAgent`; `ask` runs it
+through `CodingAgentRunner` and `Runner` with a fresh in-memory session. It
+enables the same tools as interactive mode by default; use `--no-tools` to
+disable them. Evaluation callers choose the working directory and allowed tools;
+an in-memory conversation does not isolate filesystem effects. The runtime
 runner compares output with a case's `expected` value when present; a case
 without an expected value passes if execution succeeds. Cancellation, retry,
 batch scheduling, and SQLite remain future work.

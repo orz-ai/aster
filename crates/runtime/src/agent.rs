@@ -8,7 +8,7 @@ use storage::session::Session;
 
 use crate::tools;
 
-pub type AgentEventHandler = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+pub use domain::AgentEventHandler;
 
 /// Coordinates model requests, tool calls, and session persistence for a conversation.
 pub struct CodingAgent {

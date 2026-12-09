@@ -107,23 +107,6 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
-/// One-shot adapter retained for the existing `ask` command.
-pub struct OpenAiCompatibleAgent {
-    provider: OpenAiProvider,
-}
-
-impl OpenAiCompatibleAgent {
-    pub fn from_env() -> Result<Self, BackendError> {
-        let provider = OpenAiProvider::from_env(None)?;
-        provider.validate()?;
-        Ok(Self { provider })
-    }
-    pub fn new(provider: OpenAiProvider) -> Result<Self, BackendError> {
-        provider.validate()?;
-        Ok(Self { provider })
-    }
-}
-
 pub struct MockAgent;
 
 #[async_trait]
@@ -131,38 +114,5 @@ impl AgentRunner for MockAgent {
     async fn run(&self, task: AgentTask, on_output: OutputHandler) -> Result<Value, BackendError> {
         on_output(task.case.input.to_string());
         Ok(task.case.input)
-    }
-}
-
-#[async_trait]
-impl AgentRunner for OpenAiCompatibleAgent {
-    async fn run(&self, task: AgentTask, on_output: OutputHandler) -> Result<Value, BackendError> {
-        let prompt = task
-            .case
-            .input
-            .get("message")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| task.case.input.to_string());
-        let response = self
-            .provider
-            .complete(
-                ModelRequest {
-                    messages: vec![json!({"role":"user","content":prompt})],
-                    tools: Vec::new(),
-                },
-                on_output.clone(),
-            )
-            .await?;
-        let content = response
-            .output
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !response.streamed && !content.is_empty() {
-            on_output(content.clone());
-        }
-        Ok(json!({ "message": content }))
     }
 }

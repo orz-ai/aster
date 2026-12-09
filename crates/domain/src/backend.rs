@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::model::AgentTask;
+use crate::{event::AgentEvent, model::AgentTask};
 
 pub type OutputHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type AgentEventHandler = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequest {
@@ -49,4 +50,16 @@ pub trait ModelProvider: Send + Sync {
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn run(&self, task: AgentTask, on_output: OutputHandler) -> Result<Value, BackendError>;
+
+    async fn run_with_events(
+        &self,
+        task: AgentTask,
+        on_event: AgentEventHandler,
+    ) -> Result<Value, BackendError> {
+        self.run(
+            task,
+            Arc::new(move |text| on_event(AgentEvent::TextDelta(text))),
+        )
+        .await
+    }
 }
