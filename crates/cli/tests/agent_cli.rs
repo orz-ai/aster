@@ -38,6 +38,73 @@ fn reply(stream: &mut std::net::TcpStream, body: Value) {
 }
 
 #[test]
+fn default_provider_persists_and_resumed_session_keeps_its_provider() {
+    let dir = std::env::temp_dir().join(format!("aster-providers-{}", uuid::Uuid::new_v4()));
+    let home = dir.join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = first_addr;
+    let config = |default: &str| {
+        json!({"providers":[
+        {"id":"one","name":"One","base_url":format!("http://{first_addr}/v1"),"models":["model-one"],"has_key":false},
+        {"id":"two","name":"Two","base_url":format!("http://{second_addr}/v1"),"models":["model-two"],"has_key":false}
+    ],"default":{"provider_id":default,"model":if default == "one" {"model-one"} else {"model-two"}}})
+    };
+    std::fs::write(home.join("providers.json"), config("one").to_string()).unwrap();
+    let server = thread::spawn(move || {
+        for expected in ["first", "next"] {
+            let (mut stream, _) = first.accept().unwrap();
+            let body = request(&mut stream);
+            assert_eq!(body["model"], "model-one");
+            assert_eq!(
+                body["messages"].as_array().unwrap().last().unwrap()["content"],
+                expected
+            );
+            reply(
+                &mut stream,
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}),
+            );
+        }
+    });
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_aster"))
+            .current_dir(&dir)
+            .env("ASTER_HOME", &home)
+            .env_remove("OPENAI_MODEL")
+            .env_remove("OPENAI_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--no-tools", "--print", "first"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(home.join("providers.json"), config("two").to_string()).unwrap();
+    let output = run(&["--continue", "--no-tools", "--print", "next"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    let path = std::fs::read_dir(dir.join(".aster/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let content = std::fs::read_to_string(path).unwrap();
+    assert!(content.contains("model_selection"));
+    assert!(!content.contains("api_key"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tool_call_followup_and_session_are_recorded() {
     let dir = std::env::temp_dir().join(format!("aster-cli-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use crate::agent::Agent;
+use crate::providers::{self, Config, Provider, Selection};
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -29,20 +30,77 @@ pub enum UiEvent {
     ToolEnd { error: bool, output: String },
     Finished(Result<(), String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
+    SessionInfo(String, Option<PathBuf>),
+    ModelChanged(Result<String, String>),
 }
 
 enum Command {
     Run(String),
     New,
     Switch(PathBuf),
+    SelectModel(Selection),
+    ReloadConfig,
 }
 
-struct SessionItem { path: PathBuf, title: String, id: String }
-struct SessionPicker { items: Vec<SessionItem>, query: String, selected: usize }
+struct ProviderForm {
+    id: String,
+    fields: [String; 4],
+    field: usize,
+    editing: bool,
+    had_key: bool,
+    clear_key: bool,
+    error: Option<String>,
+}
+struct ModelPicker {
+    items: Vec<(String, Selection)>,
+    selected: usize,
+    query: String,
+}
+impl ModelPicker {
+    fn filtered(&self) -> Vec<&(String, Selection)> {
+        let query = self.query.to_lowercase();
+        self.items
+            .iter()
+            .filter(|(name, _)| name.to_lowercase().contains(&query))
+            .collect()
+    }
+}
+
+struct SessionItem {
+    path: PathBuf,
+    title: String,
+    id: String,
+}
+struct SessionPicker {
+    items: Vec<SessionItem>,
+    query: String,
+    selected: usize,
+}
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/sessions", "浏览历史会话"),
+    ("/resume", "切换历史会话"),
+    ("/session", "查看当前会话"),
+    ("/connect", "添加或编辑服务商"),
+    ("/providers", "管理服务商"),
+    ("/models", "选择模型"),
+    ("/settings", "查看配置"),
+    ("/new", "新建会话"),
+    ("/clear", "新建会话"),
+    ("/help", "帮助"),
+    ("/exit", "退出"),
+    ("/quit", "退出"),
+];
 impl SessionPicker {
     fn filtered(&self) -> Vec<&SessionItem> {
         let query = self.query.to_lowercase();
-        self.items.iter().filter(|item| format!("{} {}", item.title, item.id).to_lowercase().contains(&query)).collect()
+        self.items
+            .iter()
+            .filter(|item| {
+                format!("{} {}", item.title, item.id)
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .collect()
     }
 }
 
@@ -71,6 +129,9 @@ struct App {
     session_path: Option<PathBuf>,
     session_id: String,
     picker: Option<SessionPicker>,
+    config: Config,
+    provider_form: Option<ProviderForm>,
+    model_picker: Option<ModelPicker>,
 }
 
 #[derive(Default)]
@@ -120,6 +181,9 @@ impl App {
             session_path: agent.session_path().map(|p| p.to_owned()),
             session_id: agent.session().id.to_string(),
             picker: None,
+            config: agent.config().clone(),
+            provider_form: None,
+            model_picker: None,
         }
     }
 
@@ -133,29 +197,105 @@ impl App {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if !path.extension().is_some_and(|ext| ext == "json" || ext == "jsonl") { continue; }
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext == "json" || ext == "jsonl")
+                {
+                    continue;
+                }
                 // Once migrated, show only the JSONL copy.
-                if path.extension().is_some_and(|ext| ext == "json") && path.with_extension("jsonl").exists() { continue; }
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && path.with_extension("jsonl").exists()
+                {
+                    continue;
+                }
                 if let Ok(session) = storage::session::Session::load(&path) {
-                    let title = session.messages.iter().find(|m| m["role"] == "user")
-                        .and_then(|m| m["content"].as_str()).unwrap_or("（空会话）")
-                        .lines().next().unwrap_or("").to_owned();
-                    files.push((entry.metadata()?.modified()?, SessionItem { path, title, id: session.id.to_string() }));
+                    let title = session
+                        .messages
+                        .iter()
+                        .find(|m| m["role"] == "user")
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("（空会话）")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    files.push((
+                        entry.metadata()?.modified()?,
+                        SessionItem {
+                            path,
+                            title,
+                            id: session.id.to_string(),
+                        },
+                    ));
                 }
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
-        self.picker = Some(SessionPicker { items: files.into_iter().map(|(_, item)| item).collect(), query: String::new(), selected: 0 });
+        self.picker = Some(SessionPicker {
+            items: files.into_iter().map(|(_, item)| item).collect(),
+            query: String::new(),
+            selected: 0,
+        });
         Ok(())
     }
 
-    fn notice(&mut self, text: String) { self.messages.push(Message { role: Role::Notice, text }); }
+    fn notice(&mut self, text: String) {
+        self.messages.push(Message {
+            role: Role::Notice,
+            text,
+        });
+    }
+
+    fn save_provider(&mut self, form: &ProviderForm) -> Result<()> {
+        let name = form.fields[0].trim().to_owned();
+        if self
+            .config
+            .providers
+            .iter()
+            .any(|p| p.name == name && p.id != form.id)
+        {
+            anyhow::bail!("服务商名称已存在");
+        }
+        let key = form.fields[3].trim();
+        let provider = Provider {
+            id: form.id.clone(),
+            name,
+            base_url: form.fields[1].trim().trim_end_matches('/').into(),
+            models: form.fields[2]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            has_key: !key.is_empty() || (form.had_key && !form.clear_key),
+        };
+        providers::validate(&provider)?;
+        if !key.is_empty() {
+            providers::set_key(&provider.id, key)?;
+        }
+        let mut config = self.config.clone();
+        config.providers.retain(|p| p.id != provider.id);
+        config.providers.push(provider);
+        config.save()?;
+        if form.clear_key && key.is_empty() {
+            providers::delete_key(&form.id)?;
+        }
+        self.config = config;
+        Ok(())
+    }
 
     fn submit(&mut self, sender: &Sender<Command>) -> Result<bool> {
         let prompt = self.input.trim().to_owned();
-        if prompt.is_empty() { return Ok(false); }
-        if prompt == "/exit" || prompt == "/quit" { return Ok(true); }
-        if self.busy { return Ok(false); }
+        if prompt.is_empty() {
+            return Ok(false);
+        }
+        if prompt == "/exit" || prompt == "/quit" {
+            return Ok(true);
+        }
+        if self.busy {
+            return Ok(false);
+        }
         self.input.clear();
         self.cursor = 0;
         self.scroll.offset = 0;
@@ -167,13 +307,167 @@ impl App {
             self.session_path = None;
             self.session_id = "（新会话，发送消息后创建）".into();
         } else if prompt == "/sessions" || prompt == "/resume" {
-            self.open_sessions()?;
+            if let Err(error) = self.open_sessions() {
+                self.notice(format!("读取会话列表失败: {error:#}"));
+            }
         } else if prompt == "/session" {
-            self.notice(format!("会话 ID: {}\n文件: {}", self.session_id, self.session_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "尚未保存".into())));
+            self.notice(format!(
+                "会话 ID: {}\n文件: {}",
+                self.session_id,
+                self.session_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "尚未保存".into())
+            ));
+        } else if prompt == "/connect" || prompt.starts_with("/connect ") {
+            let name = prompt.strip_prefix("/connect ").unwrap_or("").trim();
+            let existing = self.config.providers.iter().find(|p| p.name == name);
+            if !name.is_empty() && existing.is_none() {
+                self.notice(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
+            } else {
+                self.provider_form = Some(match existing {
+                    Some(p) => ProviderForm {
+                        id: p.id.clone(),
+                        fields: [
+                            p.name.clone(),
+                            p.base_url.clone(),
+                            p.models.join(", "),
+                            String::new(),
+                        ],
+                        field: 0,
+                        editing: true,
+                        had_key: p.has_key,
+                        clear_key: false,
+                        error: None,
+                    },
+                    None => ProviderForm {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        fields: [
+                            String::new(),
+                            "https://api.openai.com/v1".into(),
+                            String::new(),
+                            String::new(),
+                        ],
+                        field: 0,
+                        editing: false,
+                        had_key: false,
+                        clear_key: false,
+                        error: None,
+                    },
+                });
+            }
+        } else if prompt == "/models" || prompt == "/model" {
+            let items = self
+                .config
+                .providers
+                .iter()
+                .flat_map(|p| {
+                    p.models.iter().map(move |m| {
+                        (
+                            format!("{} / {}", p.name, m),
+                            Selection {
+                                provider_id: p.id.clone(),
+                                model: m.clone(),
+                            },
+                        )
+                    })
+                })
+                .collect();
+            self.model_picker = Some(ModelPicker {
+                items,
+                selected: 0,
+                query: String::new(),
+            });
+        } else if prompt == "/providers" {
+            let list = self
+                .config
+                .providers
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}  {}  [{}]",
+                        p.name,
+                        p.base_url,
+                        if p.has_key {
+                            "已配置 Key"
+                        } else {
+                            "无 Key"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.notice(format!(
+                "服务商列表:\n{}\n编辑: /connect 名称；删除: /providers delete 名称",
+                if list.is_empty() {
+                    "（暂无，输入 /connect 添加）"
+                } else {
+                    &list
+                }
+            ));
+        } else if let Some(name) = prompt.strip_prefix("/providers delete ") {
+            let name = name.trim();
+            if let Some(provider) = self
+                .config
+                .providers
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+            {
+                let mut updated = self.config.clone();
+                updated.providers.retain(|p| p.id != provider.id);
+                if updated
+                    .default
+                    .as_ref()
+                    .is_some_and(|s| s.provider_id == provider.id)
+                {
+                    updated.default = None;
+                }
+                match updated.save() {
+                    Ok(()) => {
+                        self.config = updated;
+                        sender.send(Command::ReloadConfig)?;
+                        if provider.has_key {
+                            if let Err(error) = providers::delete_key(&provider.id) {
+                                self.notice(format!("服务商已删除，但凭证删除失败: {error:#}"));
+                            }
+                        }
+                        self.notice(format!(
+                            "已删除服务商 {name}。已打开的会话需要重新选择模型。"
+                        ));
+                    }
+                    Err(error) => self.notice(format!("删除失败: {error:#}")),
+                }
+            } else {
+                self.notice(format!("找不到服务商: {name}"));
+            }
+        } else if prompt == "/settings" {
+            let default = self
+                .config
+                .default
+                .as_ref()
+                .and_then(|s| {
+                    self.config
+                        .resolve(s)
+                        .ok()
+                        .map(|p| format!("{} / {}", p.name, s.model))
+                })
+                .unwrap_or_else(|| "未设置（使用环境变量）".into());
+            self.notice(format!(
+                "当前模型: {}\n默认模型: {}\n配置文件: {}\n在 /models 中按 D 设置默认模型",
+                self.model,
+                default,
+                Config::path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ));
         } else if prompt.starts_with('/') {
             self.notice(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
-            self.messages.push(Message { role: Role::User, text: prompt.clone() });
+            self.messages.push(Message {
+                role: Role::User,
+                text: prompt.clone(),
+            });
             self.busy = true;
             sender.send(Command::Run(prompt))?;
         }
@@ -193,6 +487,20 @@ impl App {
                         self.scroll = ScrollState::default();
                     }
                     Err(error) => self.notice(format!("切换会话失败: {error}")),
+                }
+            }
+            UiEvent::SessionInfo(id, path) => {
+                self.session_id = id;
+                self.session_path = path;
+            }
+            UiEvent::ModelChanged(result) => {
+                self.busy = false;
+                match result {
+                    Ok(model) => {
+                        self.model = model.clone();
+                        self.notice(format!("当前模型: {model}"));
+                    }
+                    Err(error) => self.notice(format!("切换模型失败: {error}")),
                 }
             }
             UiEvent::Delta(text) => {
@@ -237,6 +545,48 @@ impl App {
             }
         }
     }
+}
+
+fn session_messages(session: &storage::session::Session) -> Vec<Message> {
+    let mut messages = Vec::new();
+    for item in &session.messages {
+        match item["role"].as_str() {
+            Some("user") | Some("assistant") => {
+                let role = if item["role"] == "user" {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
+                if let Some(text) = item["content"].as_str().filter(|text| !text.is_empty()) {
+                    messages.push(Message {
+                        role,
+                        text: text.to_owned(),
+                    });
+                }
+                if let Some(calls) = item["tool_calls"].as_array() {
+                    for call in calls {
+                        messages.push(Message {
+                            role: Role::Tool,
+                            text: format!(
+                                "{}  {}",
+                                call["function"]["name"].as_str().unwrap_or("tool"),
+                                call["function"]["arguments"].as_str().unwrap_or("")
+                            ),
+                        });
+                    }
+                }
+            }
+            Some("tool") => {
+                let text = item["content"].as_str().unwrap_or("");
+                messages.push(Message {
+                    role: Role::Tool,
+                    text: text.chars().take(1200).collect(),
+                });
+            }
+            _ => {}
+        }
+    }
+    messages
 }
 
 struct Screen {
@@ -295,17 +645,59 @@ pub fn interactive(
     initial: Option<String>,
 ) -> Result<()> {
     let mut app = App::new(&agent);
+    if let Some(error) = agent.selection_error() {
+        app.notice(format!("会话模型不可用: {error}"));
+    }
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     agent.set_ui(event_tx.clone());
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
-                Command::New => agent.clear(),
+                Command::New => {
+                    agent.clear();
+                    let _ =
+                        event_tx.send(UiEvent::SessionInfo(agent.session().id.to_string(), None));
+                }
+                Command::Switch(path) => {
+                    let result = agent
+                        .switch_session(&path)
+                        .map(|()| (path, agent.session().clone()))
+                        .map_err(|error| format!("{error:#}"));
+                    if event_tx.send(UiEvent::Switched(result)).is_err() {
+                        break;
+                    }
+                    let _ = event_tx.send(UiEvent::ModelChanged(match agent.selection_error() {
+                        Some(error) => Err(error.to_owned()),
+                        None => Ok(agent.model().to_owned()),
+                    }));
+                }
+                Command::SelectModel(selection) => {
+                    let result = agent
+                        .reload_config()
+                        .and_then(|_| agent.select_model(selection))
+                        .map(|_| agent.model().to_owned())
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = event_tx.send(UiEvent::ModelChanged(result));
+                }
+                Command::ReloadConfig => {
+                    let result = agent
+                        .reload_config()
+                        .and_then(|_| match agent.selection_error() {
+                            Some(error) => Err(anyhow::anyhow!(error.to_owned())),
+                            None => Ok(agent.model().to_owned()),
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = event_tx.send(UiEvent::ModelChanged(result));
+                }
                 Command::Run(prompt) => {
                     let result = runtime
                         .block_on(agent.turn(&prompt))
                         .map_err(|error| format!("{error:#}"));
+                    let _ = event_tx.send(UiEvent::SessionInfo(
+                        agent.session().id.to_string(),
+                        agent.session_path().map(|p| p.to_owned()),
+                    ));
                     if event_tx.send(UiEvent::Finished(result)).is_err() {
                         break;
                     }
@@ -329,6 +721,20 @@ pub fn interactive(
         }
         match event::read()? {
             Event::Paste(text) => {
+                if let Some(form) = &mut app.provider_form {
+                    form.fields[form.field].push_str(&text.replace(['\r', '\n'], ""));
+                    continue;
+                }
+                if let Some(picker) = &mut app.model_picker {
+                    picker.query.push_str(&text.replace(['\r', '\n'], " "));
+                    picker.selected = 0;
+                    continue;
+                }
+                if let Some(picker) = &mut app.picker {
+                    picker.query.push_str(&text.replace(['\r', '\n'], " "));
+                    picker.selected = 0;
+                    continue;
+                }
                 app.input
                     .insert_str(app.cursor, &text.replace("\r\n", "\n"));
                 app.cursor += text.replace("\r\n", "\n").len();
@@ -345,7 +751,147 @@ pub fn interactive(
                     }
                     continue;
                 }
+                if let Some(form) = &mut app.provider_form {
+                    match key.code {
+                        KeyCode::Esc => app.provider_form = None,
+                        KeyCode::BackTab | KeyCode::Up => form.field = form.field.saturating_sub(1),
+                        KeyCode::Tab | KeyCode::Down => form.field = (form.field + 1).min(3),
+                        KeyCode::Backspace => {
+                            form.fields[form.field].pop();
+                        }
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            form.fields[form.field].clear()
+                        }
+                        KeyCode::Char('k')
+                            if key.modifiers.contains(KeyModifiers::CONTROL) && form.field == 3 =>
+                        {
+                            form.fields[3].clear();
+                            form.clear_key = true;
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            form.fields[form.field].push(ch)
+                        }
+                        KeyCode::Enter if form.field < 3 => form.field += 1,
+                        KeyCode::Enter => {
+                            let mut form = app.provider_form.take().unwrap();
+                            match app.save_provider(&form) {
+                                Ok(()) => {
+                                    app.notice("服务商已保存。输入 /models 选择模型。".into());
+                                    command_tx.send(Command::ReloadConfig)?;
+                                }
+                                Err(error) => {
+                                    form.error = Some(format!("保存失败: {error:#}"));
+                                    app.provider_form = Some(form);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(picker) = &mut app.model_picker {
+                    match key.code {
+                        KeyCode::Esc => app.model_picker = None,
+                        KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            picker.selected =
+                                (picker.selected + 1).min(picker.filtered().len().saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            picker.query.pop();
+                            picker.selected = 0;
+                        }
+                        KeyCode::Char('D') => {
+                            let selection = picker
+                                .filtered()
+                                .get(picker.selected)
+                                .map(|item| item.1.clone());
+                            if let Some(selection) = selection {
+                                let mut config = app.config.clone();
+                                config.default = Some(selection);
+                                match config.save() {
+                                    Ok(()) => {
+                                        app.config = config;
+                                        app.notice("已设置新会话的默认模型。".into());
+                                    }
+                                    Err(error) => {
+                                        app.notice(format!("保存默认模型失败: {error:#}"))
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            picker.query.push(ch);
+                            picker.selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            let selection = picker
+                                .filtered()
+                                .get(picker.selected)
+                                .map(|item| item.1.clone());
+                            if let Some(selection) = selection {
+                                command_tx.send(Command::SelectModel(selection))?;
+                                app.busy = true;
+                                app.model_picker = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(picker) = &mut app.picker {
+                    match key.code {
+                        KeyCode::Esc => app.picker = None,
+                        KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            picker.selected =
+                                (picker.selected + 1).min(picker.filtered().len().saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            picker.query.pop();
+                            picker.selected = 0;
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            picker.query.push(ch);
+                            picker.selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            let path = picker
+                                .filtered()
+                                .get(picker.selected)
+                                .map(|item| item.path.clone());
+                            if let Some(path) = path {
+                                command_tx.send(Command::Switch(path))?;
+                                app.busy = true;
+                                app.picker = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key.code {
+                    KeyCode::Tab if app.input.starts_with('/') && !app.input.contains(' ') => {
+                        if let Some((command, _)) = SLASH_COMMANDS
+                            .iter()
+                            .find(|(command, _)| command.starts_with(&app.input))
+                        {
+                            app.input = (*command).to_string();
+                            app.cursor = app.input.len();
+                        }
+                    }
                     KeyCode::Esc if !app.input.is_empty() => {
                         app.input.clear();
                         app.cursor = 0;
@@ -403,7 +949,14 @@ pub fn interactive(
                     _ => {}
                 }
             }
-            Event::Mouse(mouse) if !app.help => handle_mouse(&mut app, mouse.kind),
+            Event::Mouse(mouse)
+                if !app.help
+                    && app.picker.is_none()
+                    && app.provider_form.is_none()
+                    && app.model_picker.is_none() =>
+            {
+                handle_mouse(&mut app, mouse.kind)
+            }
             _ => {}
         }
     }
@@ -599,11 +1152,193 @@ fn draw(frame: &mut Frame, app: &mut App) {
         ])),
         layout[3],
     );
+    if app.input.starts_with('/')
+        && !app.input.contains(' ')
+        && app.picker.is_none()
+        && app.model_picker.is_none()
+        && app.provider_form.is_none()
+        && !app.help
+    {
+        let matches: Vec<_> = SLASH_COMMANDS
+            .iter()
+            .filter(|(command, _)| command.starts_with(&app.input))
+            .collect();
+        if !matches.is_empty() {
+            let height = (matches.len() as u16 + 2).min(layout[1].height);
+            let popup = Rect::new(
+                layout[1].x,
+                layout[1].bottom().saturating_sub(height),
+                48.min(layout[1].width),
+                height,
+            );
+            frame.render_widget(Clear, popup);
+            let lines: Vec<_> = matches
+                .iter()
+                .map(|(command, description)| Line::from(format!("{command:<12} {description}")))
+                .collect();
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .title(" 命令 · Tab 补全 ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(accent)),
+                    )
+                    .style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)),
+                popup,
+            );
+        }
+    }
     if app.help {
         let area = centered(60, 10, area);
         frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new("/new    新建会话\n/help   显示帮助\n/exit   退出\n\nEnter 发送  ·  Alt+Enter 换行\n滚轮 / PageUp / PageDown 滚动消息\nEsc 关闭帮助或清空输入")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)), area);
+    }
+    if let Some(picker) = &app.picker {
+        let area = centered(76, 18, area);
+        frame.render_widget(Clear, area);
+        let matches = picker.filtered();
+        let visible = area.height.saturating_sub(5) as usize;
+        let start = picker.selected.saturating_add(1).saturating_sub(visible);
+        let mut lines = vec![
+            Line::from(format!("搜索: {}", picker.query)),
+            Line::from(""),
+        ];
+        if matches.is_empty() {
+            lines.push(Line::from("没有匹配的会话"));
+        }
+        for (index, item) in matches.iter().enumerate().skip(start).take(visible) {
+            let marker = if index == picker.selected { "›" } else { " " };
+            let title: String = item.title.chars().take(45).collect();
+            lines.push(Line::styled(
+                format!("{marker} {title}  [{}]", &item.id[..8]),
+                if index == picker.selected {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                },
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from("输入搜索 · ↑↓ 选择 · Enter 打开 · Esc 取消"));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" 会话 ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(accent)),
+                )
+                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+            area,
+        );
+    }
+    if let Some(form) = &app.provider_form {
+        let popup = centered(76, 15, area);
+        frame.render_widget(Clear, popup);
+        let labels = [
+            "服务商名称",
+            "Base URL",
+            "模型 ID（逗号分隔）",
+            "API Key（可留空）",
+        ];
+        let mut lines = Vec::new();
+        for (i, label) in labels.iter().enumerate() {
+            let value = if i == 3 {
+                if form.fields[i].is_empty() && form.clear_key {
+                    "（保存时移除 Key）".to_owned()
+                } else if form.fields[i].is_empty() && form.editing && form.had_key {
+                    "（留空保留已有 Key）".to_owned()
+                } else {
+                    "●".repeat(form.fields[i].chars().count())
+                }
+            } else {
+                form.fields[i].clone()
+            };
+            lines.push(Line::styled(
+                format!(
+                    "{} {}: {}",
+                    if i == form.field { "›" } else { " " },
+                    label,
+                    value
+                ),
+                if i == form.field {
+                    Style::default().fg(accent)
+                } else {
+                    Style::default().fg(Color::White)
+                },
+            ));
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(
+            "Tab / ↑↓ 切换 · Ctrl+A 清空 · Enter 保存 · Esc 取消",
+        ));
+        if let Some(error) = &form.error {
+            lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+        }
+        lines.push(Line::from("仅支持 OpenAI Chat Completions 兼容接口"));
+        lines.push(Line::from("Key 字段按 Ctrl+K 可移除已保存的 Key"));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" 配置服务商 ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(accent)),
+                )
+                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+            popup,
+        );
+    }
+    if let Some(picker) = &app.model_picker {
+        let popup = centered(76, 18, area);
+        frame.render_widget(Clear, popup);
+        let matches = picker.filtered();
+        let visible = popup.height.saturating_sub(5) as usize;
+        let start = picker.selected.saturating_add(1).saturating_sub(visible);
+        let mut lines = vec![
+            Line::from(format!("搜索: {}", picker.query)),
+            Line::from(""),
+        ];
+        if matches.is_empty() {
+            lines.push(Line::from("没有可选模型；使用 /connect 添加服务商"));
+        }
+        for (index, (name, selection)) in matches.iter().enumerate().skip(start).take(visible) {
+            let default = if app.config.default.as_ref() == Some(selection) {
+                " [默认]"
+            } else {
+                ""
+            };
+            lines.push(Line::styled(
+                format!(
+                    "{} {}{}",
+                    if index == picker.selected { "›" } else { " " },
+                    name,
+                    default
+                ),
+                if index == picker.selected {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                },
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "输入搜索 · ↑↓ 选择 · Enter 切换 · Shift+D 设为默认 · Esc 取消",
+        ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" 选择模型 ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(accent)),
+                )
+                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+            popup,
+        );
     }
 }
 fn centered(width: u16, height: u16, area: Rect) -> Rect {
@@ -621,6 +1356,95 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn provider_form_masks_api_key() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            model_picker: None,
+            provider_form: Some(ProviderForm {
+                id: "id".into(),
+                fields: [
+                    "provider".into(),
+                    "https://example.com/v1".into(),
+                    "model".into(),
+                    "secret-api-key".into(),
+                ],
+                field: 3,
+                editing: false,
+                had_key: false,
+                clear_key: false,
+                error: None,
+            }),
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!screen.contains("secret-api-key"));
+        assert!(screen.contains("●●●"));
+    }
+
+    #[test]
+    fn session_picker_searches_and_restores_tool_history() {
+        let dir = std::env::temp_dir().join(format!("aster-picker-{}", uuid::Uuid::new_v4()));
+        let mut saved = storage::session::Session::new(dir.clone());
+        saved
+            .messages
+            .push(serde_json::json!({"role":"user","content":"查找配置"}));
+        saved.messages.push(serde_json::json!({"role":"assistant","content":null,"tool_calls":[{"function":{"name":"read","arguments":"config"}}]}));
+        saved
+            .messages
+            .push(serde_json::json!({"role":"tool","content":"config contents"}));
+        let path = dir.join(format!("{}.jsonl", saved.id));
+        saved.create_log(&path).unwrap();
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: Some(dir.clone()),
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+        };
+        app.open_sessions().unwrap();
+        let picker = app.picker.as_mut().unwrap();
+        picker.query = "配置".into();
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.filtered()[0].path, path);
+        picker.query = "不存在".into();
+        assert!(picker.filtered().is_empty());
+        app.receive(UiEvent::Switched(Ok((path, saved))));
+        assert_eq!(app.messages.len(), 3);
+        assert!(app.messages[1].text.contains("read"));
+        assert!(app.messages[2].text.contains("config contents"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn draws_welcome_and_unicode_input() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -633,6 +1457,13 @@ mod tests {
             busy: false,
             scroll: ScrollState::default(),
             help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -663,6 +1494,13 @@ mod tests {
             busy: true,
             scroll: ScrollState::default(),
             help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -695,6 +1533,13 @@ mod tests {
             busy: true,
             scroll: ScrollState::default(),
             help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -723,6 +1568,13 @@ mod tests {
             busy: false,
             scroll: ScrollState::default(),
             help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -766,6 +1618,13 @@ mod tests {
             busy: true,
             scroll: ScrollState::default(),
             help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);

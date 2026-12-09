@@ -9,12 +9,16 @@ use runtime::{AgentEventHandler, CodingAgent};
 use serde_json::json;
 use storage::session::Session;
 
+use crate::providers::{self, Config, Selection};
 use crate::tui::UiEvent;
 
 /// Connects the application layer to terminal-specific output.
 pub struct Agent {
     inner: CodingAgent,
     model: String,
+    config: Config,
+    selection: Option<Selection>,
+    selection_error: Option<String>,
 }
 
 impl Agent {
@@ -26,8 +30,32 @@ impl Agent {
         json_mode: bool,
         selected_tools: Vec<String>,
     ) -> Result<Self> {
-        let provider = OpenAiProvider::from_env(model)?;
-        let model = provider.model().to_owned();
+        let config = Config::load()?;
+        let saved_selection = session
+            .model_selection
+            .clone()
+            .map(serde_json::from_value::<Selection>)
+            .transpose()?;
+        let mut selection = saved_selection.or_else(|| config.default.clone());
+        if let (Some(selection), Some(override_model)) = (&mut selection, &model) {
+            selection.model = override_model.clone();
+        }
+        let selected_provider = selection
+            .as_ref()
+            .map(|selection| provider_for(&config, selection));
+        let selection_error = selected_provider
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .map(|error| format!("{error:#}"));
+        let provider = match selected_provider {
+            Some(Ok(provider)) => provider,
+            _ => OpenAiProvider::from_env(model)?,
+        };
+        let model = if let Some(error) = &selection_error {
+            format!("配置失效: {error}")
+        } else {
+            provider.model().to_owned()
+        };
         let mut inner = CodingAgent::new(
             Arc::new(provider),
             session,
@@ -36,14 +64,30 @@ impl Agent {
             selected_tools,
         );
         inner.set_event_handler(terminal_events(json_mode, None));
-        Ok(Self { inner, model })
+        if let Some(selection) = &selection {
+            inner.session.model_selection = Some(serde_json::to_value(selection)?);
+        }
+        Ok(Self {
+            inner,
+            model,
+            config,
+            selection,
+            selection_error,
+        })
     }
 
     pub async fn turn(&mut self, prompt: &str) -> Result<()> {
+        if let Some(error) = &self.selection_error {
+            anyhow::bail!("{error}");
+        }
         self.inner.turn(prompt).await
     }
     pub fn clear(&mut self) {
         self.inner.clear();
+        self.inner.session.model_selection = self
+            .selection
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok());
     }
     pub fn set_ui(&mut self, sender: Sender<UiEvent>) {
         self.inner
@@ -59,9 +103,81 @@ impl Agent {
         &self.inner.session
     }
 
-    pub fn session_dir(&self) -> Option<&Path> { self.inner.session_dir() }
-    pub fn session_path(&self) -> Option<&Path> { self.inner.session_path() }
-    pub fn switch_session(&mut self, path: &Path) -> Result<()> { self.inner.switch_session(path) }
+    pub fn session_dir(&self) -> Option<&Path> {
+        self.inner.session_dir()
+    }
+    pub fn session_path(&self) -> Option<&Path> {
+        self.inner.session_path()
+    }
+    pub fn switch_session(&mut self, path: &Path) -> Result<()> {
+        self.inner.switch_session(path)?;
+        if let Some(value) = self.inner.session.model_selection.clone() {
+            let selection: Selection = serde_json::from_value(value)?;
+            if let Err(error) = self.select_model(selection.clone()) {
+                self.model = "配置失效".into();
+                self.selection_error = Some(format!("{error:#}"));
+                self.selection = Some(selection);
+            }
+        } else if self.config.default.is_some() {
+            let selection = self.config.default.clone().unwrap();
+            if let Err(error) = self.select_model(selection.clone()) {
+                self.model = "配置失效".into();
+                self.selection_error = Some(format!("{error:#}"));
+                self.selection = Some(selection);
+            }
+        } else {
+            let provider = OpenAiProvider::from_env(None)?;
+            self.model = provider.model().to_owned();
+            self.inner.set_untracked_provider(Arc::new(provider));
+            self.selection = None;
+            self.selection_error = None;
+        }
+        Ok(())
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn reload_config(&mut self) -> Result<()> {
+        self.config = Config::load()?;
+        if let Some(selection) = self.selection.clone() {
+            if let Err(error) = self.select_model(selection) {
+                self.selection_error = Some(format!("{error:#}"));
+                self.model = "配置失效".into();
+            }
+        }
+        Ok(())
+    }
+    pub fn select_model(&mut self, selection: Selection) -> Result<()> {
+        let provider = provider_for(&self.config, &selection)?;
+        self.inner
+            .set_provider(Arc::new(provider), serde_json::to_value(&selection)?)?;
+        self.model = format!(
+            "{} / {}",
+            self.config.resolve(&selection)?.name,
+            selection.model
+        );
+        self.selection = Some(selection);
+        self.selection_error = None;
+        Ok(())
+    }
+    pub fn selection_error(&self) -> Option<&str> {
+        self.selection_error.as_deref()
+    }
+}
+
+pub(crate) fn provider_for(config: &Config, selection: &Selection) -> Result<OpenAiProvider> {
+    let info = config.resolve(selection)?;
+    let key = if info.has_key {
+        Some(providers::get_key(&info.id)?)
+    } else {
+        None
+    };
+    Ok(OpenAiProvider::new(
+        selection.model.clone(),
+        info.base_url.clone(),
+        key,
+    )?)
 }
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {

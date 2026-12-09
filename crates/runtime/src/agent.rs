@@ -41,6 +41,25 @@ impl CodingAgent {
     pub fn set_event_handler(&mut self, on_event: AgentEventHandler) {
         self.on_event = on_event;
     }
+    pub fn set_provider(
+        &mut self,
+        provider: Arc<dyn ModelProvider>,
+        selection: Value,
+    ) -> Result<()> {
+        if let Some(path) = &self.session_path {
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                Session::repair_tail(path)?;
+                Session::append_selection(path, &selection)?;
+            }
+        }
+        self.session.model_selection = Some(selection);
+        self.provider = provider;
+        Ok(())
+    }
+    pub fn set_untracked_provider(&mut self, provider: Arc<dyn ModelProvider>) {
+        self.provider = provider;
+        self.session.model_selection = None;
+    }
     pub fn cwd(&self) -> &Path {
         &self.session.cwd
     }
@@ -66,6 +85,11 @@ impl CodingAgent {
 
     pub async fn turn(&mut self, prompt: &str) -> Result<()> {
         self.prepare_log()?;
+        if let (Some(path), Some(selection)) = (&self.session_path, &self.session.model_selection) {
+            if self.session_dir.is_some() {
+                Session::append_selection(path, selection)?;
+            }
+        }
         // A process may have stopped between a tool call and its result. Complete
         // those protocol messages without executing the tool a second time.
         let mut pending = Vec::new();
@@ -289,6 +313,38 @@ mod tests {
         assert!(messages[3]["content"].as_str().unwrap().contains("unknown"));
         assert_eq!(messages[4]["content"], "continue");
         assert_eq!(Session::load(&path).unwrap().messages.len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_session_changes_model_context() {
+        let dir = std::env::temp_dir().join(format!("aster-switch-{}", uuid::Uuid::new_v4()));
+        let mut saved = Session::new(dir.clone());
+        saved
+            .messages
+            .push(json!({"role":"user","content":"old task"}));
+        saved
+            .messages
+            .push(json!({"role":"assistant","content":"old answer"}));
+        let path = dir.join("old.jsonl");
+        saved.create_log(&path).unwrap();
+        let provider = Arc::new(FakeProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut agent = CodingAgent::new(
+            provider.clone(),
+            Session::new(dir.clone()),
+            Some(dir.clone()),
+            None,
+            vec![],
+        );
+        agent.switch_session(&path).unwrap();
+        agent.turn("next").await.unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests[0].messages[1]["content"], "old task");
+        assert_eq!(requests[0].messages[2]["content"], "old answer");
+        assert_eq!(requests[0].messages[3]["content"], "next");
+        assert_eq!(Session::load(&path).unwrap().messages.len(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

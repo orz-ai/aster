@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
     pub cwd: PathBuf,
     pub messages: Vec<Value>,
+    #[serde(default)]
+    pub model_selection: Option<Value>,
 }
 
 impl Session {
@@ -19,6 +21,7 @@ impl Session {
             id: Uuid::new_v4(),
             cwd,
             messages: Vec::new(),
+            model_selection: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl Session {
             id: serde_json::from_value(header["id"].clone())?,
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
+            model_selection: None,
         };
         for line in lines {
             let record: Value = serde_json::from_slice(line)
@@ -53,6 +57,9 @@ impl Session {
                         .context("session message missing payload")?
                         .clone(),
                 );
+            }
+            if record["type"] == "model_selection" {
+                session.model_selection = record.get("selection").cloned();
             }
         }
         Ok(session)
@@ -77,6 +84,12 @@ impl Session {
         for message in &self.messages {
             write_record(&mut file, &json!({"type":"message", "message":message}))?;
         }
+        if let Some(selection) = &self.model_selection {
+            write_record(
+                &mut file,
+                &json!({"type":"model_selection", "selection":selection}),
+            )?;
+        }
         Ok(())
     }
 
@@ -86,6 +99,14 @@ impl Session {
             .open(path)
             .with_context(|| format!("append session {}", path.display()))?;
         write_record(&mut file, &json!({"type":"message", "message":message}))
+    }
+
+    pub fn append_selection(path: &Path, selection: &Value) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(
+            &mut file,
+            &json!({"type":"model_selection", "selection":selection}),
+        )
     }
 
     /// Discard only an unfinished trailing line after an interrupted write.

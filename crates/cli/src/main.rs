@@ -1,5 +1,6 @@
 mod agent;
 mod markdown;
+mod providers;
 mod tui;
 
 use std::io::{IsTerminal, Read, Write};
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use backends::{MockAgent, OpenAiCompatibleAgent};
+use backends::{MockAgent, OpenAiCompatibleAgent, OpenAiProvider};
 use clap::{Parser, Subcommand};
 use domain::{AgentTask, TestCase};
 use runtime::Runner;
@@ -93,7 +94,16 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Some(Command::Ask { message }) => {
-            let agent = OpenAiCompatibleAgent::from_env()?;
+            let config = providers::Config::load()?;
+            let provider = if let Some(mut selection) = config.default.clone() {
+                if let Some(model) = cli.model {
+                    selection.model = model;
+                }
+                agent::provider_for(&config, &selection)?
+            } else {
+                OpenAiProvider::from_env(cli.model)?
+            };
+            let agent = OpenAiCompatibleAgent::new(provider)?;
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),

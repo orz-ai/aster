@@ -17,19 +17,28 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     /// Reads provider settings without requiring credentials until a request is made.
     pub fn from_env(model: Option<String>) -> Result<Self, BackendError> {
+        Self::new(
+            model
+                .or_else(|| std::env::var("OPENAI_MODEL").ok())
+                .unwrap_or_default(),
+            std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
+            Some(std::env::var("OPENAI_API_KEY").unwrap_or_default()),
+        )
+    }
+
+    pub fn new(
+        model: String,
+        base_url: String,
+        api_key: Option<String>,
+    ) -> Result<Self, BackendError> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|error| BackendError::Request(error.to_string()))?;
         Ok(Self {
-            api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
-            model: model
-                .or_else(|| std::env::var("OPENAI_MODEL").ok())
-                .unwrap_or_default(),
-            base_url: std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".into())
-                .trim_end_matches('/')
-                .to_owned(),
+            api_key: api_key.unwrap_or_default(),
+            model,
+            base_url: base_url.trim_end_matches('/').to_owned(),
             client,
         })
     }
@@ -43,11 +52,6 @@ impl OpenAiProvider {
     }
 
     fn validate(&self) -> Result<(), BackendError> {
-        if self.api_key.is_empty() {
-            return Err(BackendError::NotConfigured(
-                "请设置 OPENAI_API_KEY（可写入 .env）".into(),
-            ));
-        }
         if self.model.is_empty() {
             return Err(BackendError::NotConfigured(
                 "请设置 OPENAI_MODEL 或使用 --model".into(),
@@ -73,10 +77,15 @@ impl ModelProvider for OpenAiProvider {
             })).collect();
             body["tools"] = json!(tools);
         }
-        let response = self
+        let request = self
             .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
+            .post(format!("{}/chat/completions", self.base_url));
+        let request = if self.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.api_key)
+        };
+        let response = request
             .json(&body)
             .send()
             .await
@@ -106,6 +115,10 @@ pub struct OpenAiCompatibleAgent {
 impl OpenAiCompatibleAgent {
     pub fn from_env() -> Result<Self, BackendError> {
         let provider = OpenAiProvider::from_env(None)?;
+        provider.validate()?;
+        Ok(Self { provider })
+    }
+    pub fn new(provider: OpenAiProvider) -> Result<Self, BackendError> {
         provider.validate()?;
         Ok(Self { provider })
     }
