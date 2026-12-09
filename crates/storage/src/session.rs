@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use domain::{ContentBlock, Message, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 pub struct Session {
     pub id: Uuid,
     pub cwd: PathBuf,
-    pub messages: Vec<Value>,
+    pub messages: Vec<Message>,
     #[serde(default)]
     pub model_selection: Option<Value>,
 }
@@ -29,8 +30,23 @@ impl Session {
         let data =
             std::fs::read(path).with_context(|| format!("read session {}", path.display()))?;
         if path.extension().is_some_and(|ext| ext == "json") {
-            return serde_json::from_slice(&data)
-                .with_context(|| format!("parse session {}", path.display()));
+            let value: Value = serde_json::from_slice(&data)
+                .with_context(|| format!("parse session {}", path.display()))?;
+            let messages = value["messages"]
+                .as_array()
+                .context("legacy session messages missing")?
+                .iter()
+                .map(legacy_message)
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self {
+                id: serde_json::from_value(value["id"].clone())?,
+                cwd: serde_json::from_value(value["cwd"].clone())?,
+                messages,
+                model_selection: value
+                    .get("model_selection")
+                    .filter(|v| !v.is_null())
+                    .cloned(),
+            });
         }
         let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let mut lines = data[..complete]
@@ -38,7 +54,7 @@ impl Session {
             .filter(|line| !line.is_empty());
         let header: Value =
             serde_json::from_slice(lines.next().context("session has no complete header")?)?;
-        if header["type"] != "session" || header["version"] != 1 {
+        if header["type"] != "session" || (header["version"] != 1 && header["version"] != 2) {
             bail!("unsupported session header in {}", path.display());
         }
         let mut session = Self {
@@ -51,12 +67,19 @@ impl Session {
             let record: Value = serde_json::from_slice(line)
                 .with_context(|| format!("parse session {}", path.display()))?;
             if record["type"] == "message" {
-                session.messages.push(
+                session.messages.push(legacy_message(
+                    record
+                        .get("message")
+                        .context("session message missing payload")?,
+                )?);
+            }
+            if record["type"] == "typed_message" {
+                session.messages.push(serde_json::from_value(
                     record
                         .get("message")
                         .context("session message missing payload")?
                         .clone(),
-                );
+                )?);
             }
             if record["type"] == "model_selection" {
                 session.model_selection = record.get("selection").cloned();
@@ -79,10 +102,13 @@ impl Session {
             .with_context(|| format!("create session {}", path.display()))?;
         write_record(
             &mut file,
-            &json!({"type":"session", "version":1, "id":self.id, "cwd":self.cwd}),
+            &json!({"type":"session", "version":2, "id":self.id, "cwd":self.cwd}),
         )?;
         for message in &self.messages {
-            write_record(&mut file, &json!({"type":"message", "message":message}))?;
+            write_record(
+                &mut file,
+                &json!({"type":"typed_message", "message":message}),
+            )?;
         }
         if let Some(selection) = &self.model_selection {
             write_record(
@@ -93,12 +119,15 @@ impl Session {
         Ok(())
     }
 
-    pub fn append(path: &Path, message: &Value) -> Result<()> {
+    pub fn append(path: &Path, message: &Message) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(path)
             .with_context(|| format!("append session {}", path.display()))?;
-        write_record(&mut file, &json!({"type":"message", "message":message}))
+        write_record(
+            &mut file,
+            &json!({"type":"typed_message", "message":message}),
+        )
     }
 
     pub fn append_selection(path: &Path, selection: &Value) -> Result<()> {
@@ -121,6 +150,83 @@ impl Session {
         }
         Ok(())
     }
+}
+
+// Read the OpenAI-shaped messages written by earlier versions of Aster.
+fn legacy_message(value: &Value) -> Result<Message> {
+    let role = value
+        .get("role")
+        .and_then(Value::as_str)
+        .context("legacy message missing role")?;
+    let text = || {
+        value
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("legacy message missing text")
+    };
+    Ok(match role {
+        "system" => Message::System { text: text()? },
+        "user" => Message::User { text: text()? },
+        "tool" => Message::ToolResult {
+            result: ToolResult {
+                call_id: value
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .context("legacy tool result missing id")?
+                    .into(),
+                output: text()?,
+                is_error: false,
+            },
+        },
+        "assistant" => {
+            let mut content = Vec::new();
+            if value
+                .get("content")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                bail!("unsupported legacy assistant content");
+            }
+            if let Some(text) = value
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                content.push(ContentBlock::Text { text: text.into() });
+            }
+            if let Some(calls) = value.get("tool_calls") {
+                for call in calls
+                    .as_array()
+                    .context("legacy tool calls must be an array")?
+                {
+                    let function = call
+                        .get("function")
+                        .context("legacy call missing function")?;
+                    content.push(ContentBlock::ToolCall {
+                        call: ToolCall {
+                            id: call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .context("legacy call missing id")?
+                                .into(),
+                            name: function
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .context("legacy call missing name")?
+                                .into(),
+                            arguments: function
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .context("legacy call missing arguments")?
+                                .into(),
+                        },
+                    });
+                }
+            }
+            Message::Assistant { content }
+        }
+        _ => bail!("unsupported legacy message role: {role}"),
+    })
 }
 
 fn write_record(file: &mut std::fs::File, record: &Value) -> Result<()> {
@@ -160,7 +266,13 @@ mod tests {
         let path = dir.join("session.jsonl");
         let session = Session::new(dir.clone());
         session.create_log(&path).unwrap();
-        Session::append(&path, &json!({"role":"user","content":"hello"})).unwrap();
+        Session::append(
+            &path,
+            &Message::User {
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -169,10 +281,67 @@ mod tests {
         drop(file);
         assert_eq!(Session::load(&path).unwrap().messages.len(), 1);
         Session::repair_tail(&path).unwrap();
-        Session::append(&path, &json!({"role":"assistant","content":"world"})).unwrap();
+        Session::append(
+            &path,
+            &Message::Assistant {
+                content: vec![ContentBlock::Text {
+                    text: "world".into(),
+                }],
+            },
+        )
+        .unwrap();
         let restored = Session::load(&path).unwrap();
         assert_eq!(restored.messages.len(), 2);
-        assert_eq!(restored.messages[1]["content"], "world");
+        assert_eq!(
+            restored.messages[1],
+            Message::Assistant {
+                content: vec![ContentBlock::Text {
+                    text: "world".into()
+                }]
+            }
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_jsonl_with_tool_call_can_be_continued() {
+        let dir = std::env::temp_dir().join(format!("aster-legacy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.jsonl");
+        let id = Uuid::new_v4();
+        let records = [
+            json!({"type":"session","version":1,"id":id,"cwd":dir}),
+            json!({"type":"message","message":{"role":"user","content":"read"}}),
+            json!({"type":"message","message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":"{bad"}}]}}),
+            json!({"type":"message","message":{"role":"tool","tool_call_id":"call-1","content":"invalid arguments"}}),
+        ];
+        std::fs::write(
+            &path,
+            records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let loaded = Session::load(&path).unwrap();
+        assert!(
+            matches!(&loaded.messages[1], Message::Assistant { content } if matches!(&content[0], ContentBlock::ToolCall { call } if call.arguments == "{bad"))
+        );
+        assert!(
+            matches!(&loaded.messages[2], Message::ToolResult { result } if result.call_id == "call-1")
+        );
+        Session::append(
+            &path,
+            &Message::User {
+                text: "continue".into(),
+            },
+        )
+        .unwrap();
+        let reloaded = Session::load(&path).unwrap();
+        assert_eq!(reloaded.messages.len(), 4);
+        assert_eq!(
+            reloaded.messages[3],
+            Message::User {
+                text: "continue".into()
+            }
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

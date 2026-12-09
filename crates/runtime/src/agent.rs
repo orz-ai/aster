@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use domain::{AgentEvent, ModelProvider, ModelRequest, OutputHandler};
-use serde_json::{json, Value};
+use domain::{
+    AgentEvent, ContentBlock, Message, ModelProvider, ModelRequest, OutputHandler, ToolResult,
+};
+use serde_json::Value;
 use storage::session::Session;
 
 use crate::tools;
@@ -94,19 +96,32 @@ impl CodingAgent {
         // those protocol messages without executing the tool a second time.
         let mut pending = Vec::new();
         for message in &self.session.messages {
-            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-                pending = calls
-                    .iter()
-                    .filter_map(|call| call["id"].as_str().map(str::to_owned))
-                    .collect();
-            } else if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
-                pending.retain(|item| item != id);
+            match message {
+                Message::Assistant { content } => {
+                    pending = content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::ToolCall { call } => Some(call.id.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                }
+                Message::ToolResult { result } => pending.retain(|id| id != &result.call_id),
+                _ => {}
             }
         }
         for id in pending {
-            self.record_message(json!({"role":"tool","tool_call_id":id,"content":"Tool execution was interrupted; its result is unknown."}))?;
+            self.record_message(Message::ToolResult {
+                result: ToolResult {
+                    call_id: id,
+                    output: "Tool execution was interrupted; its result is unknown.".into(),
+                    is_error: true,
+                },
+            })?;
         }
-        self.record_message(json!({"role":"user","content":prompt}))?;
+        self.record_message(Message::User {
+            text: prompt.into(),
+        })?;
         self.run_turn().await
     }
 
@@ -127,7 +142,7 @@ impl CodingAgent {
         Ok(())
     }
 
-    fn record_message(&mut self, message: Value) -> Result<()> {
+    fn record_message(&mut self, message: Message) -> Result<()> {
         if self.session_dir.is_some() {
             Session::append(
                 self.session_path
@@ -142,8 +157,9 @@ impl CodingAgent {
 
     async fn run_turn(&mut self) -> Result<()> {
         for _ in 0..50 {
-            let mut messages =
-                vec![json!({"role":"system","content":system_prompt(&self.session.cwd)})];
+            let mut messages = vec![Message::System {
+                text: system_prompt(&self.session.cwd),
+            }];
             messages.extend(self.session.messages.iter().cloned());
             let definitions = tools::definitions()
                 .into_iter()
@@ -162,22 +178,19 @@ impl CodingAgent {
                     on_output,
                 )
                 .await?;
-            let message = response
+            let text = response.output.text();
+            let calls: Vec<_> = response
                 .output
-                .as_object()
-                .context("model response has no assistant message")?
-                .clone();
-            let calls = message
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let text = message
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            self.record_message(Value::Object(message))?;
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall { call } => Some(call.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.record_message(Message::Assistant {
+                content: response.output.content,
+            })?;
             (self.on_event)(AgentEvent::AssistantMessage {
                 text,
                 streamed: response.streamed,
@@ -187,23 +200,13 @@ impl CodingAgent {
                 return Ok(());
             }
             for call in calls {
-                let id = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .context("tool call missing id")?;
-                let function = call.get("function").context("tool call missing function")?;
-                let name = function
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .context("tool call missing name")?;
-                let raw = function
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .context("tool call missing arguments")?;
+                let id = &call.id;
+                let name = &call.name;
+                let raw = &call.arguments;
                 (self.on_event)(AgentEvent::ToolStart {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments: raw.into(),
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: raw.clone(),
                 });
                 let result = match serde_json::from_str::<Value>(raw) {
                     Ok(args) if self.selected_tools.iter().any(|tool| tool == name) => {
@@ -215,12 +218,18 @@ impl CodingAgent {
                 let error = result.is_err();
                 let output = result.unwrap_or_else(|error| format!("Error: {error:#}"));
                 (self.on_event)(AgentEvent::ToolEnd {
-                    id: id.into(),
-                    name: name.into(),
+                    id: id.clone(),
+                    name: name.clone(),
                     error,
                     output: output.clone(),
                 });
-                self.record_message(json!({"role":"tool","tool_call_id":id,"content":output}))?;
+                self.record_message(Message::ToolResult {
+                    result: ToolResult {
+                        call_id: id.clone(),
+                        output,
+                        is_error: error,
+                    },
+                })?;
             }
         }
         bail!("tool call limit reached (50 model requests)")
@@ -239,7 +248,7 @@ fn system_prompt(cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{BackendError, ModelResponse};
+    use domain::{AssistantMessage, BackendError, ModelResponse, ToolCall};
     use std::sync::Mutex;
 
     struct FakeProvider {
@@ -256,7 +265,11 @@ mod tests {
             self.requests.lock().unwrap().push(request);
             on_output("hello".into());
             Ok(ModelResponse {
-                output: json!({"role":"assistant","content":"hello"}),
+                output: AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "hello".into(),
+                    }],
+                },
                 streamed: true,
             })
         }
@@ -277,7 +290,12 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests[0].tools.len(), 1);
         assert_eq!(requests[0].tools[0].name, "read");
-        assert_eq!(requests[0].messages.last().unwrap()["content"], "question");
+        assert_eq!(
+            requests[0].messages.last().unwrap(),
+            &Message::User {
+                text: "question".into()
+            }
+        );
         assert!(events
             .lock()
             .unwrap()
@@ -290,10 +308,16 @@ mod tests {
     async fn interrupted_tool_call_is_recorded_without_reexecution() {
         let dir = std::env::temp_dir().join(format!("aster-recovery-{}", uuid::Uuid::new_v4()));
         let mut session = Session::new(dir.clone());
-        session
-            .messages
-            .push(json!({"role":"user","content":"run"}));
-        session.messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"bash","arguments":"{}"}}]}));
+        session.messages.push(Message::User { text: "run".into() });
+        session.messages.push(Message::Assistant {
+            content: vec![ContentBlock::ToolCall {
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        });
         let path = dir.join("session.jsonl");
         session.create_log(&path).unwrap();
         let provider = Arc::new(FakeProvider {
@@ -309,9 +333,15 @@ mod tests {
         agent.turn("continue").await.unwrap();
         let requests = provider.requests.lock().unwrap();
         let messages = &requests[0].messages;
-        assert_eq!(messages[3]["tool_call_id"], "call-1");
-        assert!(messages[3]["content"].as_str().unwrap().contains("unknown"));
-        assert_eq!(messages[4]["content"], "continue");
+        assert!(
+            matches!(&messages[3], Message::ToolResult { result } if result.call_id == "call-1" && result.output.contains("unknown"))
+        );
+        assert_eq!(
+            messages[4],
+            Message::User {
+                text: "continue".into()
+            }
+        );
         assert_eq!(Session::load(&path).unwrap().messages.len(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -320,12 +350,14 @@ mod tests {
     async fn switching_session_changes_model_context() {
         let dir = std::env::temp_dir().join(format!("aster-switch-{}", uuid::Uuid::new_v4()));
         let mut saved = Session::new(dir.clone());
-        saved
-            .messages
-            .push(json!({"role":"user","content":"old task"}));
-        saved
-            .messages
-            .push(json!({"role":"assistant","content":"old answer"}));
+        saved.messages.push(Message::User {
+            text: "old task".into(),
+        });
+        saved.messages.push(Message::Assistant {
+            content: vec![ContentBlock::Text {
+                text: "old answer".into(),
+            }],
+        });
         let path = dir.join("old.jsonl");
         saved.create_log(&path).unwrap();
         let provider = Arc::new(FakeProvider {
@@ -341,9 +373,26 @@ mod tests {
         agent.switch_session(&path).unwrap();
         agent.turn("next").await.unwrap();
         let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests[0].messages[1]["content"], "old task");
-        assert_eq!(requests[0].messages[2]["content"], "old answer");
-        assert_eq!(requests[0].messages[3]["content"], "next");
+        assert_eq!(
+            requests[0].messages[1],
+            Message::User {
+                text: "old task".into()
+            }
+        );
+        assert_eq!(
+            requests[0].messages[2],
+            Message::Assistant {
+                content: vec![ContentBlock::Text {
+                    text: "old answer".into()
+                }]
+            }
+        );
+        assert_eq!(
+            requests[0].messages[3],
+            Message::User {
+                text: "next".into()
+            }
+        );
         assert_eq!(Session::load(&path).unwrap().messages.len(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }

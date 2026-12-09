@@ -55,13 +55,13 @@ impl CodingAgentRunner {
             .turn(&prompt)
             .await
             .map_err(|error| BackendError::Request(format!("{error:#}")))?;
-        let content = agent
-            .session
-            .messages
-            .last()
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let content = match agent.session.messages.last() {
+            Some(domain::Message::Assistant { content }) => domain::AssistantMessage {
+                content: content.clone(),
+            }
+            .text(),
+            _ => String::new(),
+        };
         Ok(json!({"message":content}))
     }
 }
@@ -96,7 +96,10 @@ impl AgentRunner for CodingAgentRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{HarnessEvent, ModelRequest, ModelResponse, RunStatus, TestCase};
+    use domain::{
+        AssistantMessage, ContentBlock, HarnessEvent, Message, ModelRequest, ModelResponse,
+        RunStatus, TestCase, ToolCall,
+    };
     use std::sync::Mutex;
     use uuid::Uuid;
 
@@ -110,12 +113,24 @@ mod tests {
             request: ModelRequest,
             _: OutputHandler,
         ) -> Result<ModelResponse, BackendError> {
-            let is_first = request.messages.last().unwrap()["role"] == "user";
+            let is_first = matches!(request.messages.last(), Some(Message::User { .. }));
             self.requests.lock().unwrap().push(request);
             let output = if is_first {
-                json!({"role":"assistant","content":null,"tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]})
+                AssistantMessage {
+                    content: vec![ContentBlock::ToolCall {
+                        call: ToolCall {
+                            id: "call".into(),
+                            name: "read".into(),
+                            arguments: "{\"path\":\"note.txt\"}".into(),
+                        },
+                    }],
+                }
             } else {
-                json!({"role":"assistant","content":"done"})
+                AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                }
             };
             Ok(ModelResponse {
                 output,
@@ -189,7 +204,9 @@ mod tests {
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[0].messages.len(), 2);
         assert_eq!(requests[2].messages.len(), 2);
-        assert_eq!(requests[1].messages.last().unwrap()["content"], "contents");
+        assert!(
+            matches!(requests[1].messages.last(), Some(Message::ToolResult { result }) if result.output == "contents")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

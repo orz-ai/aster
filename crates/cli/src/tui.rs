@@ -213,8 +213,10 @@ impl App {
                     let title = session
                         .messages
                         .iter()
-                        .find(|m| m["role"] == "user")
-                        .and_then(|m| m["content"].as_str())
+                        .find_map(|m| match m {
+                            domain::Message::User { text } => Some(text.as_str()),
+                            _ => None,
+                        })
                         .unwrap_or("（空会话）")
                         .lines()
                         .next()
@@ -550,37 +552,32 @@ impl App {
 fn session_messages(session: &storage::session::Session) -> Vec<Message> {
     let mut messages = Vec::new();
     for item in &session.messages {
-        match item["role"].as_str() {
-            Some("user") | Some("assistant") => {
-                let role = if item["role"] == "user" {
-                    Role::User
-                } else {
-                    Role::Assistant
-                };
-                if let Some(text) = item["content"].as_str().filter(|text| !text.is_empty()) {
-                    messages.push(Message {
-                        role,
-                        text: text.to_owned(),
-                    });
-                }
-                if let Some(calls) = item["tool_calls"].as_array() {
-                    for call in calls {
-                        messages.push(Message {
+        match item {
+            domain::Message::User { text } => messages.push(Message {
+                role: Role::User,
+                text: text.clone(),
+            }),
+            domain::Message::Assistant { content } => {
+                for block in content {
+                    match block {
+                        domain::ContentBlock::Text { text } if !text.is_empty() => {
+                            messages.push(Message {
+                                role: Role::Assistant,
+                                text: text.clone(),
+                            })
+                        }
+                        domain::ContentBlock::ToolCall { call } => messages.push(Message {
                             role: Role::Tool,
-                            text: format!(
-                                "{}  {}",
-                                call["function"]["name"].as_str().unwrap_or("tool"),
-                                call["function"]["arguments"].as_str().unwrap_or("")
-                            ),
-                        });
+                            text: format!("{}  {}", call.name, call.arguments),
+                        }),
+                        _ => {}
                     }
                 }
             }
-            Some("tool") => {
-                let text = item["content"].as_str().unwrap_or("");
+            domain::Message::ToolResult { result } => {
                 messages.push(Message {
                     role: Role::Tool,
-                    text: text.chars().take(1200).collect(),
+                    text: result.output.chars().take(1200).collect(),
                 });
             }
             _ => {}
@@ -1406,13 +1403,25 @@ mod tests {
     fn session_picker_searches_and_restores_tool_history() {
         let dir = std::env::temp_dir().join(format!("aster-picker-{}", uuid::Uuid::new_v4()));
         let mut saved = storage::session::Session::new(dir.clone());
-        saved
-            .messages
-            .push(serde_json::json!({"role":"user","content":"查找配置"}));
-        saved.messages.push(serde_json::json!({"role":"assistant","content":null,"tool_calls":[{"function":{"name":"read","arguments":"config"}}]}));
-        saved
-            .messages
-            .push(serde_json::json!({"role":"tool","content":"config contents"}));
+        saved.messages.push(domain::Message::User {
+            text: "查找配置".into(),
+        });
+        saved.messages.push(domain::Message::Assistant {
+            content: vec![domain::ContentBlock::ToolCall {
+                call: domain::ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: "config".into(),
+                },
+            }],
+        });
+        saved.messages.push(domain::Message::ToolResult {
+            result: domain::ToolResult {
+                call_id: "call".into(),
+                output: "config contents".into(),
+                is_error: false,
+            },
+        });
         let path = dir.join(format!("{}.jsonl", saved.id));
         saved.create_log(&path).unwrap();
         let mut app = App {

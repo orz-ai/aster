@@ -2,7 +2,8 @@ mod streaming;
 
 use async_trait::async_trait;
 use domain::{
-    AgentRunner, AgentTask, BackendError, ModelProvider, ModelRequest, ModelResponse, OutputHandler,
+    AgentRunner, AgentTask, AssistantMessage, BackendError, ContentBlock, Message, ModelProvider,
+    ModelRequest, ModelResponse, OutputHandler, ToolCall,
 };
 use serde_json::{json, Value};
 
@@ -69,7 +70,8 @@ impl ModelProvider for OpenAiProvider {
         on_output: OutputHandler,
     ) -> Result<ModelResponse, BackendError> {
         self.validate()?;
-        let mut body = json!({"model": self.model, "stream": true, "messages": request.messages});
+        let messages: Vec<Value> = request.messages.iter().map(openai_message).collect();
+        let mut body = json!({"model": self.model, "stream": true, "messages": messages});
         if !request.tools.is_empty() {
             let tools: Vec<_> = request.tools.into_iter().map(|tool| json!({
                 "type":"function",
@@ -101,10 +103,85 @@ impl ModelProvider for OpenAiProvider {
             .await
             .map_err(|error| BackendError::Request(format!("{error:#}")))?;
         Ok(ModelResponse {
-            output: Value::Object(message),
+            output: parse_assistant(&Value::Object(message)).map_err(|error| {
+                BackendError::Request(format!("invalid model response: {error:#}"))
+            })?,
             streamed,
         })
     }
+}
+
+fn openai_message(message: &Message) -> Value {
+    match message {
+        Message::System { text } => json!({"role":"system","content":text}),
+        Message::User { text } => json!({"role":"user","content":text}),
+        Message::ToolResult { result } => {
+            json!({"role":"tool","tool_call_id":result.call_id,"content":result.output})
+        }
+        Message::Assistant { content } => {
+            let text: String = content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<Value> = content.iter().filter_map(|block| match block {
+                ContentBlock::ToolCall { call } => Some(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})), _ => None
+            }).collect();
+            let mut message = json!({"role":"assistant","content":if text.is_empty() {Value::Null} else {json!(text)}});
+            if !calls.is_empty() {
+                message["tool_calls"] = json!(calls);
+            }
+            message
+        }
+    }
+}
+
+fn parse_assistant(value: &Value) -> anyhow::Result<AssistantMessage> {
+    use anyhow::{bail, Context};
+    let mut content = Vec::new();
+    if let Some(text) = value
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        content.push(ContentBlock::Text {
+            text: text.to_owned(),
+        });
+    } else if value
+        .get("content")
+        .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        bail!("unsupported assistant content");
+    }
+    if let Some(calls) = value.get("tool_calls") {
+        for call in calls.as_array().context("tool_calls must be an array")? {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .context("tool call missing id")?;
+            let function = call.get("function").context("tool call missing function")?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .context("tool call missing name")?;
+            let arguments = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .context("tool call missing arguments")?;
+            content.push(ContentBlock::ToolCall {
+                call: ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                },
+            });
+        }
+    }
+    Ok(AssistantMessage { content })
 }
 
 pub struct MockAgent;
@@ -114,5 +191,42 @@ impl AgentRunner for MockAgent {
     async fn run(&self, task: AgentTask, on_output: OutputHandler) -> Result<Value, BackendError> {
         on_output(task.case.input.to_string());
         Ok(task.case.input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::ToolResult;
+
+    #[test]
+    fn openai_conversion_round_trips_tool_calls_and_results() {
+        let raw = json!({"role":"assistant","content":"checking","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":"{bad"}}]});
+        let assistant = parse_assistant(&raw).unwrap();
+        assert_eq!(assistant.text(), "checking");
+        assert!(
+            matches!(&assistant.content[1], ContentBlock::ToolCall { call } if call.id == "call-1" && call.arguments == "{bad")
+        );
+        assert_eq!(
+            openai_message(&Message::Assistant {
+                content: assistant.content
+            }),
+            raw
+        );
+        let result = Message::ToolResult {
+            result: ToolResult {
+                call_id: "call-1".into(),
+                output: "invalid arguments".into(),
+                is_error: true,
+            },
+        };
+        assert_eq!(
+            openai_message(&result),
+            json!({"role":"tool","tool_call_id":"call-1","content":"invalid arguments"})
+        );
+        assert!(parse_assistant(
+            &json!({"content":null,"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]})
+        )
+        .is_err());
     }
 }

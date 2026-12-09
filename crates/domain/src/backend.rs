@@ -12,7 +12,7 @@ pub type AgentEventHandler = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRequest {
-    pub messages: Vec<Value>,
+    pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
 }
 
@@ -25,9 +25,57 @@ pub struct ToolDefinition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelResponse {
-    pub output: Value,
+    pub output: AssistantMessage,
     /// Whether text was already delivered through the output handler.
     pub streamed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Message {
+    System { text: String },
+    User { text: String },
+    Assistant { content: Vec<ContentBlock> },
+    ToolResult { result: ToolResult },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text { text: String },
+    ToolCall { call: ToolCall },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// The model's raw arguments; invalid JSON must remain available to the tool loop.
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    pub content: Vec<ContentBlock>,
+}
+
+impl AssistantMessage {
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Error)]

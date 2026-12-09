@@ -75,8 +75,10 @@ with `--no-tools`. Use `@path` in a prompt to include a UTF-8 file.
 
 Sessions are stored under `.aster/sessions` in the current directory. Use
 `--continue` to resume the latest session, `--session path/to/session.jsonl`
-to open a specific one, or `--no-session` for an in-memory session. Interactive
-commands include `/sessions` (or `/resume`) to search and switch sessions,
+to open a specific one, or `--no-session` for an in-memory session. Older JSON
+and version 1 JSONL sessions can be read and continued; new messages use typed
+records that older Aster versions cannot read. Interactive commands include
+`/sessions` (or `/resume`) to search and switch sessions,
 `/session` for current session information, `/new`, `/help`, and `/exit`.
 Type `/` to see available commands; Tab completes a matching command.
 The session picker accepts a search query, arrow keys, Enter, and Escape.
