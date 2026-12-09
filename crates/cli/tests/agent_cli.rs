@@ -87,8 +87,9 @@ fn tool_call_followup_and_session_are_recorded() {
         .unwrap()
         .unwrap()
         .path();
-    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(path.extension().unwrap(), "jsonl");
+    let saved = storage::session::Session::load(&path).unwrap();
+    assert_eq!(saved.messages.len(), 4);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -179,6 +180,15 @@ fn continue_sends_previous_messages() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "continued");
+    let migrated = sessions.join(format!("{id}.jsonl"));
+    assert_eq!(
+        storage::session::Session::load(&migrated)
+            .unwrap()
+            .messages
+            .len(),
+        4
+    );
+    assert!(sessions.join(format!("{id}.json")).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

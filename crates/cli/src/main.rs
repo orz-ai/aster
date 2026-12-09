@@ -1,4 +1,5 @@
 mod agent;
+mod markdown;
 mod tui;
 
 use std::io::{IsTerminal, Read, Write};

@@ -1,4 +1,5 @@
 use std::io::{self, Stdout};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use crate::agent::Agent;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -27,11 +28,22 @@ pub enum UiEvent {
     ToolStart { name: String, arguments: String },
     ToolEnd { error: bool, output: String },
     Finished(Result<(), String>),
+    Switched(Result<(PathBuf, storage::session::Session), String>),
 }
 
 enum Command {
     Run(String),
     New,
+    Switch(PathBuf),
+}
+
+struct SessionItem { path: PathBuf, title: String, id: String }
+struct SessionPicker { items: Vec<SessionItem>, query: String, selected: usize }
+impl SessionPicker {
+    fn filtered(&self) -> Vec<&SessionItem> {
+        let query = self.query.to_lowercase();
+        self.items.iter().filter(|item| format!("{} {}", item.title, item.id).to_lowercase().contains(&query)).collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,30 +65,48 @@ struct App {
     input: String,          // 用户正在输入的那行文本
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
     busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
-    scroll: usize,          // 消息区的滚动偏移量
+    scroll: ScrollState,    // 消息区的滚动位置
     help: bool,             // 是否显示帮助面板/快捷键提示
+    session_dir: Option<PathBuf>,
+    session_path: Option<PathBuf>,
+    session_id: String,
+    picker: Option<SessionPicker>,
+}
+
+#[derive(Default)]
+struct ScrollState {
+    offset: usize,
+    max: usize,
+    previous_lines: usize,
+    previous_width: usize,
+}
+
+impl ScrollState {
+    fn update(&mut self, lines: usize, visible: usize, width: usize) {
+        // Keep the current reading position when streamed output adds lines below it.
+        if self.offset > 0 && self.previous_width == width {
+            self.offset = self
+                .offset
+                .saturating_add(lines.saturating_sub(self.previous_lines));
+        }
+        self.max = lines.saturating_sub(visible);
+        self.offset = self.offset.min(self.max);
+        self.previous_lines = lines;
+        self.previous_width = width;
+    }
+
+    fn up(&mut self, lines: usize) {
+        self.offset = self.offset.saturating_add(lines).min(self.max);
+    }
+
+    fn down(&mut self, lines: usize) {
+        self.offset = self.offset.saturating_sub(lines);
+    }
 }
 
 impl App {
     fn new(agent: &Agent) -> Self {
-        let messages = agent
-            .session()
-            .messages
-            .iter()
-            .filter_map(|item| {
-                let role = match item.get("role")?.as_str()? {
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    _ => return None,
-                };
-                let text = item.get("content")?.as_str()?.to_owned();
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(Message { role, text })
-                }
-            })
-            .collect();
+        let messages = session_messages(agent.session());
         Self {
             model: agent.model().to_owned(),
             cwd: agent.cwd().display().to_string(),
@@ -84,35 +114,66 @@ impl App {
             input: String::new(),
             cursor: 0,
             busy: false,
-            scroll: 0,
+            scroll: ScrollState::default(),
             help: false,
+            session_dir: agent.session_dir().map(|p| p.to_owned()),
+            session_path: agent.session_path().map(|p| p.to_owned()),
+            session_id: agent.session().id.to_string(),
+            picker: None,
         }
     }
 
+    fn open_sessions(&mut self) -> Result<()> {
+        let Some(dir) = &self.session_dir else {
+            self.notice("当前使用 --no-session，没有保存会话。".into());
+            return Ok(());
+        };
+        let mut files = Vec::new();
+        if dir.exists() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "json" || ext == "jsonl") { continue; }
+                // Once migrated, show only the JSONL copy.
+                if path.extension().is_some_and(|ext| ext == "json") && path.with_extension("jsonl").exists() { continue; }
+                if let Ok(session) = storage::session::Session::load(&path) {
+                    let title = session.messages.iter().find(|m| m["role"] == "user")
+                        .and_then(|m| m["content"].as_str()).unwrap_or("（空会话）")
+                        .lines().next().unwrap_or("").to_owned();
+                    files.push((entry.metadata()?.modified()?, SessionItem { path, title, id: session.id.to_string() }));
+                }
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        self.picker = Some(SessionPicker { items: files.into_iter().map(|(_, item)| item).collect(), query: String::new(), selected: 0 });
+        Ok(())
+    }
+
+    fn notice(&mut self, text: String) { self.messages.push(Message { role: Role::Notice, text }); }
+
     fn submit(&mut self, sender: &Sender<Command>) -> Result<bool> {
         let prompt = self.input.trim().to_owned();
-        if prompt.is_empty() {
-            return Ok(false);
-        }
-        if prompt == "/exit" || prompt == "/quit" {
-            return Ok(true);
-        }
-        if self.busy {
-            return Ok(false);
-        }
+        if prompt.is_empty() { return Ok(false); }
+        if prompt == "/exit" || prompt == "/quit" { return Ok(true); }
+        if self.busy { return Ok(false); }
         self.input.clear();
         self.cursor = 0;
-        self.scroll = 0;
+        self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
-        } else if prompt == "/new" {
+        } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.messages.clear();
+            self.session_path = None;
+            self.session_id = "（新会话，发送消息后创建）".into();
+        } else if prompt == "/sessions" || prompt == "/resume" {
+            self.open_sessions()?;
+        } else if prompt == "/session" {
+            self.notice(format!("会话 ID: {}\n文件: {}", self.session_id, self.session_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "尚未保存".into())));
+        } else if prompt.starts_with('/') {
+            self.notice(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
-            self.messages.push(Message {
-                role: Role::User,
-                text: prompt.clone(),
-            });
+            self.messages.push(Message { role: Role::User, text: prompt.clone() });
             self.busy = true;
             sender.send(Command::Run(prompt))?;
         }
@@ -121,6 +182,19 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::Switched(result) => {
+                self.busy = false;
+                match result {
+                    Ok((path, session)) => {
+                        self.session_id = session.id.to_string();
+                        self.cwd = session.cwd.display().to_string();
+                        self.session_path = Some(path);
+                        self.messages = session_messages(&session);
+                        self.scroll = ScrollState::default();
+                    }
+                    Err(error) => self.notice(format!("切换会话失败: {error}")),
+                }
+            }
             UiEvent::Delta(text) => {
                 if self
                     .messages
@@ -172,14 +246,30 @@ impl Screen {
     fn open() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(error) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
+            let _ = execute!(
+                stdout,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode();
             return Err(error.into());
         }
         match Terminal::new(CrosstermBackend::new(stdout)) {
             Ok(terminal) => Ok(Self { terminal }),
             Err(error) => {
-                let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+                let _ = execute!(
+                    io::stdout(),
+                    DisableMouseCapture,
+                    DisableBracketedPaste,
+                    LeaveAlternateScreen
+                );
                 let _ = disable_raw_mode();
                 Err(error.into())
             }
@@ -191,6 +281,7 @@ impl Drop for Screen {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
         );
@@ -232,7 +323,7 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
-        screen.terminal.draw(|frame| draw(frame, &app))?;
+        screen.terminal.draw(|frame| draw(frame, &mut app))?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
@@ -307,20 +398,24 @@ pub fn interactive(
                     }
                     KeyCode::Home => app.cursor = 0,
                     KeyCode::End => app.cursor = app.input.len(),
-                    KeyCode::PageUp => app.scroll = app.scroll.saturating_add(10),
-                    KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(10),
+                    KeyCode::PageUp => app.scroll.up(10),
+                    KeyCode::PageDown => app.scroll.down(10),
                     _ => {}
                 }
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                event::MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3),
-                event::MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
-                _ => {}
-            },
+            Event::Mouse(mouse) if !app.help => handle_mouse(&mut app, mouse.kind),
             _ => {}
         }
     }
     Ok(())
+}
+
+fn handle_mouse(app: &mut App, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollUp => app.scroll.up(3),
+        MouseEventKind::ScrollDown => app.scroll.down(3),
+        _ => {}
+    }
 }
 
 fn wrapped(text: &str, width: usize) -> Vec<String> {
@@ -343,7 +438,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     result
 }
 
-fn draw(frame: &mut Frame, app: &App) {
+fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let input_width = area.width.saturating_sub(6).max(1) as usize;
     let input_lines = wrapped(&app.input, input_width);
@@ -403,15 +498,19 @@ fn draw(frame: &mut Frame, app: &App) {
             format!("  {label}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
-        for line in wrapped(&message.text, width) {
-            lines.push(Line::from(Span::styled(
-                format!("  {line}"),
-                Style::default().fg(if message.role == Role::Tool {
-                    muted
-                } else {
-                    Color::White
-                }),
-            )));
+        if message.role == Role::Assistant {
+            lines.extend(crate::markdown::render(&message.text, width));
+        } else {
+            for line in wrapped(&message.text, width) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(if message.role == Role::Tool {
+                        muted
+                    } else {
+                        Color::White
+                    }),
+                )));
+            }
         }
     }
     if app.busy {
@@ -421,10 +520,11 @@ fn draw(frame: &mut Frame, app: &App) {
         )));
     }
     let visible = layout[1].height as usize;
+    app.scroll.update(lines.len(), visible, width);
     let start = lines
         .len()
         .saturating_sub(visible)
-        .saturating_sub(app.scroll);
+        .saturating_sub(app.scroll.offset);
     frame.render_widget(
         Paragraph::new(
             lines
@@ -493,7 +593,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
-                "  Enter 发送  ·  Alt+Enter 换行  ·  PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
+                "  Enter 发送  ·  Alt+Enter 换行  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
                 Style::default().fg(muted),
             ),
         ])),
@@ -502,7 +602,7 @@ fn draw(frame: &mut Frame, app: &App) {
     if app.help {
         let area = centered(60, 10, area);
         frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new("/new    新建会话\n/help   显示帮助\n/exit   退出\n\nEnter 发送  ·  Alt+Enter 换行\nPageUp / PageDown 滚动消息\nEsc 关闭帮助或清空输入")
+        frame.render_widget(Paragraph::new("/new    新建会话\n/help   显示帮助\n/exit   退出\n\nEnter 发送  ·  Alt+Enter 换行\n滚轮 / PageUp / PageDown 滚动消息\nEsc 关闭帮助或清空输入")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)), area);
     }
 }
@@ -524,17 +624,17 @@ mod tests {
     #[test]
     fn draws_welcome_and_unicode_input() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        let app = App {
+        let mut app = App {
             model: "test-model".into(),
             cwd: "project".into(),
             messages: vec![],
             input: "你好".into(),
             cursor: "你好".len(),
             busy: false,
-            scroll: 0,
+            scroll: ScrollState::default(),
             help: false,
         };
-        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -561,7 +661,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
-            scroll: 0,
+            scroll: ScrollState::default(),
             help: false,
         };
         app.receive(UiEvent::Delta("你".into()));
@@ -578,5 +678,101 @@ mod tests {
         assert_eq!(app.messages[0].text, "你好");
         assert!(app.messages[1].text.contains("content"));
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn renders_streamed_assistant_markdown_but_keeps_user_text_literal() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![Message {
+                role: Role::User,
+                text: "**原样**".into(),
+            }],
+            input: String::new(),
+            cursor: 0,
+            busy: true,
+            scroll: ScrollState::default(),
+            help: false,
+        };
+        app.receive(UiEvent::Delta("- **阅读".into()));
+        app.receive(UiEvent::Delta("代码**：说明".into()));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let cells = terminal.backend().buffer().content();
+        let visible = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(visible.contains("**")); // User input is intentionally not parsed.
+        assert!(cells
+            .iter()
+            .any(|cell| cell.symbol() == "阅" && cell.modifier.contains(Modifier::BOLD)));
+        assert_eq!(app.messages.last().unwrap().text, "- **阅读代码**：说明");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_history_and_stays_within_bounds() {
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![Message {
+                role: Role::Assistant,
+                text: (0..40).map(|n| format!("Line-{n:02}\n\n")).collect(),
+            }],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+        };
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = |terminal: &Terminal<TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(screen(&terminal).contains("Line-39"));
+
+        for _ in 0..100 {
+            handle_mouse(&mut app, MouseEventKind::ScrollUp);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("Line-00"));
+        assert_eq!(app.scroll.offset, app.scroll.max);
+
+        for _ in 0..100 {
+            handle_mouse(&mut app, MouseEventKind::ScrollDown);
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("Line-39"));
+        assert_eq!(app.scroll.offset, 0);
+    }
+
+    #[test]
+    fn streaming_does_not_move_the_reader_away_from_history() {
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![Message {
+                role: Role::Assistant,
+                text: (0..20).map(|n| format!("Line-{n:02}\n\n")).collect(),
+            }],
+            input: String::new(),
+            cursor: 0,
+            busy: true,
+            scroll: ScrollState::default(),
+            help: false,
+        };
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        handle_mouse(&mut app, MouseEventKind::ScrollUp);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let before = terminal.backend().buffer().clone();
+        app.receive(UiEvent::Delta("Line-new\n\n".into()));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(&before, terminal.backend().buffer());
     }
 }

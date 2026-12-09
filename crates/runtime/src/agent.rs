@@ -49,22 +49,70 @@ impl CodingAgent {
         self.session_path = None;
     }
 
+    pub fn session_dir(&self) -> Option<&Path> {
+        self.session_dir.as_deref()
+    }
+
+    pub fn session_path(&self) -> Option<&Path> {
+        self.session_path.as_deref()
+    }
+
+    pub fn switch_session(&mut self, path: &Path) -> Result<()> {
+        let session = Session::load(path)?;
+        self.session = session;
+        self.session_path = Some(path.to_owned());
+        Ok(())
+    }
+
     pub async fn turn(&mut self, prompt: &str) -> Result<()> {
-        let checkpoint = self.session.messages.len();
-        self.session
-            .messages
-            .push(json!({"role":"user","content":prompt}));
-        if let Err(error) = self.run_turn().await {
-            self.session.messages.truncate(checkpoint);
-            return Err(error);
-        }
-        if let Some(dir) = &self.session_dir {
-            if let Some(path) = &self.session_path {
-                self.session.save_to(path)?;
-            } else {
-                self.session_path = Some(self.session.save(dir)?);
+        self.prepare_log()?;
+        // A process may have stopped between a tool call and its result. Complete
+        // those protocol messages without executing the tool a second time.
+        let mut pending = Vec::new();
+        for message in &self.session.messages {
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                pending = calls
+                    .iter()
+                    .filter_map(|call| call["id"].as_str().map(str::to_owned))
+                    .collect();
+            } else if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
+                pending.retain(|item| item != id);
             }
         }
+        for id in pending {
+            self.record_message(json!({"role":"tool","tool_call_id":id,"content":"Tool execution was interrupted; its result is unknown."}))?;
+        }
+        self.record_message(json!({"role":"user","content":prompt}))?;
+        self.run_turn().await
+    }
+
+    fn prepare_log(&mut self) -> Result<()> {
+        let Some(dir) = &self.session_dir else {
+            return Ok(());
+        };
+        let path = match &self.session_path {
+            Some(path) if path.extension().is_some_and(|ext| ext == "jsonl") => {
+                Session::repair_tail(path)?;
+                return Ok(());
+            }
+            Some(path) => path.with_extension("jsonl"),
+            None => dir.join(format!("{}.jsonl", self.session.id)),
+        };
+        self.session.create_log(&path)?;
+        self.session_path = Some(path);
+        Ok(())
+    }
+
+    fn record_message(&mut self, message: Value) -> Result<()> {
+        if self.session_dir.is_some() {
+            Session::append(
+                self.session_path
+                    .as_deref()
+                    .context("session log is not initialized")?,
+                &message,
+            )?;
+        }
+        self.session.messages.push(message);
         Ok(())
     }
 
@@ -105,7 +153,7 @@ impl CodingAgent {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            self.session.messages.push(Value::Object(message));
+            self.record_message(Value::Object(message))?;
             (self.on_event)(AgentEvent::AssistantMessage {
                 text,
                 streamed: response.streamed,
@@ -148,9 +196,7 @@ impl CodingAgent {
                     error,
                     output: output.clone(),
                 });
-                self.session
-                    .messages
-                    .push(json!({"role":"tool","tool_call_id":id,"content":output}));
+                self.record_message(json!({"role":"tool","tool_call_id":id,"content":output}))?;
             }
         }
         bail!("tool call limit reached (50 model requests)")
@@ -214,5 +260,35 @@ mod tests {
             .iter()
             .any(|event| matches!(event, AgentEvent::TextDelta(text) if text == "hello")));
         assert_eq!(agent.session.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn interrupted_tool_call_is_recorded_without_reexecution() {
+        let dir = std::env::temp_dir().join(format!("aster-recovery-{}", uuid::Uuid::new_v4()));
+        let mut session = Session::new(dir.clone());
+        session
+            .messages
+            .push(json!({"role":"user","content":"run"}));
+        session.messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"bash","arguments":"{}"}}]}));
+        let path = dir.join("session.jsonl");
+        session.create_log(&path).unwrap();
+        let provider = Arc::new(FakeProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut agent = CodingAgent::new(
+            provider.clone(),
+            session,
+            Some(dir.clone()),
+            Some(path.clone()),
+            vec![],
+        );
+        agent.turn("continue").await.unwrap();
+        let requests = provider.requests.lock().unwrap();
+        let messages = &requests[0].messages;
+        assert_eq!(messages[3]["tool_call_id"], "call-1");
+        assert!(messages[3]["content"].as_str().unwrap().contains("unknown"));
+        assert_eq!(messages[4]["content"], "continue");
+        assert_eq!(Session::load(&path).unwrap().messages.len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

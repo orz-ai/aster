@@ -50,8 +50,9 @@ cargo run -p cli --
 ```
 
 In a terminal this opens the interactive interface. Enter sends a message,
-Alt+Enter (or Shift+Enter where supported) inserts a newline, PageUp/PageDown
-scroll the conversation, and Ctrl+C exits. `/help` shows available commands.
+Alt+Enter (or Shift+Enter where supported) inserts a newline; the mouse wheel
+or PageUp/PageDown scrolls the conversation, and Ctrl+C exits. `/help` shows
+available commands.
 The model response and tool activity appear as they arrive. The interface can
 open before credentials are configured; sending requires the environment above.
 
@@ -69,7 +70,7 @@ user's permissions. Select a subset with `--tools read,bash` or disable tools
 with `--no-tools`. Use `@path` in a prompt to include a UTF-8 file.
 
 Sessions are stored under `.aster/sessions` in the current directory. Use
-`--continue` to resume the latest session, `--session path/to/session.json`
+`--continue` to resume the latest session, `--session path/to/session.jsonl`
 to open a specific one, or `--no-session` for an in-memory session. Interactive
 commands include `/new`, `/help`, and `/exit`. `--model` overrides
 `OPENAI_MODEL` for one invocation. Run `aster --help` for the complete list of

@@ -58,6 +58,10 @@ impl Agent {
     pub fn session(&self) -> &Session {
         &self.inner.session
     }
+
+    pub fn session_dir(&self) -> Option<&Path> { self.inner.session_dir() }
+    pub fn session_path(&self) -> Option<&Path> { self.inner.session_path() }
+    pub fn switch_session(&mut self, path: &Path) -> Result<()> { self.inner.switch_session(path) }
 }
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
