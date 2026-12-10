@@ -92,6 +92,8 @@ pub enum BackendError {
     Request(String),
     #[error("backend is not configured: {0}")]
     NotConfigured(String),
+    #[error("model context window exceeded")]
+    ContextLimit,
     #[error("model request timed out: {0}")]
     Timeout(String),
     #[error("model rate limit (HTTP {status}): {detail}")]

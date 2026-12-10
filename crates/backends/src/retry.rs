@@ -2,6 +2,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::BackendError;
+use futures_util::StreamExt;
 use reqwest::{header::RETRY_AFTER, RequestBuilder, Response, StatusCode};
 
 const MAX_ATTEMPTS: usize = 3;
@@ -56,6 +57,36 @@ fn status_error(status: StatusCode, detail: String) -> BackendError {
     }
 }
 
+async fn is_context_limit(response: Response) -> bool {
+    // Inspect only a bounded error payload and never include it in the error shown to users.
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        if bytes.len() + chunk.len() > 16_384 {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let matched = [
+        body.pointer("/error/code"),
+        body.pointer("/error/type"),
+        body.get("code"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|v| v.as_str())
+    .any(|code| {
+        matches!(
+            code,
+            "context_length_exceeded" | "model_context_window_exceeded" | "context_window_exceeded"
+        )
+    });
+    matched
+}
+
 fn retryable_network(error: &reqwest::Error) -> bool {
     if error.is_timeout() {
         return true;
@@ -107,6 +138,11 @@ async fn send_with_attempts(
                     return Err(status_error(status, format!("server requested retry after {} seconds; exceeds automatic retry limit", requested.unwrap().as_secs())));
                 }
                 if !retry {
+                    if matches!(status.as_u16(), 400 | 413 | 422)
+                        && is_context_limit(response).await
+                    {
+                        return Err(BackendError::ContextLimit);
+                    }
                     let detail = if retryable_status(status) && attempt > 0 {
                         format!("failed after {} attempts", attempt + 1)
                     } else {
@@ -321,6 +357,25 @@ mod tests {
         assert!(error.to_string().contains("not retried"));
         assert_eq!(&*output.lock().unwrap(), "partial");
         assert_eq!(count.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn recognizes_structured_context_overflow_without_exposing_body() {
+        let body = r#"{"error":{"code":"context_length_exceeded","message":"secret"}}"#;
+        let (url, count, task) = server(
+            vec![response(
+                "400 Bad Request",
+                "Content-Type: application/json\r\n",
+                body,
+            )],
+            Duration::ZERO,
+        )
+        .await;
+        let error = send(reqwest::Client::new().post(url)).await.unwrap_err();
+        assert!(matches!(error, BackendError::ContextLimit));
+        assert!(!error.to_string().contains("secret"));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
         task.abort();
     }
 

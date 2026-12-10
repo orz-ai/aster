@@ -327,10 +327,13 @@ fn verify_identity(id_token: &str, client_id: &str, nonce: &str, keys: &Value) -
     Ok(claims)
 }
 
-async fn model_list(access_token: &str) -> Result<Vec<(String, String)>> {
+async fn model_list(access_token: &str) -> Result<Vec<(String, String, Option<usize>)>> {
     model_list_at(MODELS, access_token).await
 }
-async fn model_list_at(endpoint: &str, access_token: &str) -> Result<Vec<(String, String)>> {
+async fn model_list_at(
+    endpoint: &str,
+    access_token: &str,
+) -> Result<Vec<(String, String, Option<usize>)>> {
     let response = client()?
         .get(endpoint)
         .timeout(Duration::from_secs(15))
@@ -342,7 +345,7 @@ async fn model_list_at(endpoint: &str, access_token: &str) -> Result<Vec<(String
         bail!("获取模型列表失败 (HTTP {})", response.status());
     }
     let data: Value = response.json().await?;
-    let models: Vec<(String, String)> = data["models"]
+    let models: Vec<(String, String, Option<usize>)> = data["models"]
         .as_array()
         .context("模型列表格式无效")?
         .iter()
@@ -352,6 +355,10 @@ async fn model_list_at(endpoint: &str, access_token: &str) -> Result<Vec<(String
                 (
                     slug.to_owned(),
                     m["display_name"].as_str().unwrap_or(slug).to_owned(),
+                    m["context_window"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n >= 1024),
                 )
             })
         })
@@ -515,6 +522,7 @@ pub async fn login(account_id: Option<String>) -> Result<LoginOutcome> {
         base_url: RESOURCE.into(),
         models: Vec::new(),
         model_labels: Default::default(),
+        model_context_windows: Default::default(),
         has_key: true,
         kind: ProviderKind::Chatgpt,
     };
@@ -550,6 +558,7 @@ fn persist_authorized(
     if let Some(existing) = config.providers.iter().find(|p| p.id == id) {
         provider.models = existing.models.clone();
         provider.model_labels = existing.model_labels.clone();
+        provider.model_context_windows = existing.model_context_windows.clone();
     }
     config.providers.retain(|p| p.id != id);
     config.providers.push(provider.clone());
@@ -569,8 +578,15 @@ fn persist_authorized(
 async fn refresh_account_models(id: &str) -> Result<Selection> {
     let token = access_token(id).await?;
     let models = model_list(&token).await?;
-    let labels = models.iter().cloned().collect();
-    let model_ids: Vec<String> = models.into_iter().map(|(id, _)| id).collect();
+    let labels = models
+        .iter()
+        .map(|(id, label, _)| (id.clone(), label.clone()))
+        .collect();
+    let windows: Vec<_> = models
+        .iter()
+        .filter_map(|(id, _, window)| window.map(|w| (id.clone(), w)))
+        .collect();
+    let model_ids: Vec<String> = models.into_iter().map(|(id, _, _)| id).collect();
     let selection = Selection {
         provider_id: id.to_owned(),
         model: model_ids[0].clone(),
@@ -582,6 +598,10 @@ async fn refresh_account_models(id: &str) -> Result<Selection> {
         .iter_mut()
         .find(|p| p.id == id && p.kind == ProviderKind::Chatgpt)
         .context("ChatGPT 账号不存在")?;
+    provider
+        .model_context_windows
+        .retain(|model, _| model_ids.contains(model));
+    provider.model_context_windows.extend(windows);
     provider.models = model_ids;
     provider.model_labels = labels;
     if config.default.is_none() {
@@ -776,13 +796,16 @@ mod tests {
             let count = stream.read(&mut buffer).unwrap();
             let headers = String::from_utf8_lossy(&buffer[..count]).to_ascii_lowercase();
             assert!(headers.contains("authorization: bearer test-token"));
-            let body = r#"{"models":[{"slug":"visible","display_name":"Visible Model","visibility":"list"},{"slug":"hidden","visibility":"hidden"}]}"#;
+            let body = r#"{"models":[{"slug":"visible","display_name":"Visible Model","visibility":"list","context_window":128000},{"slug":"hidden","visibility":"hidden"}]}"#;
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         });
         let models = model_list_at(&format!("http://{address}/models"), "test-token")
             .await
             .unwrap();
-        assert_eq!(models, vec![("visible".into(), "Visible Model".into())]);
+        assert_eq!(
+            models,
+            vec![("visible".into(), "Visible Model".into(), Some(128000))]
+        );
         server.join().unwrap();
     }
 
@@ -878,6 +901,7 @@ mod tests {
             base_url: RESOURCE.into(),
             models: vec![],
             model_labels: Default::default(),
+            model_context_windows: Default::default(),
             has_key: true,
             kind: ProviderKind::Chatgpt,
         };

@@ -120,10 +120,12 @@ fn main() -> Result<()> {
         }
         Some(Command::Ask { message }) => {
             let config = providers::Config::load()?;
+            let mut metadata_window = None;
             let provider = if let Some(mut selection) = config.default.clone() {
                 if let Some(model) = cli.model {
                     selection.model = model;
                 }
+                metadata_window = config.context_window(&selection);
                 agent::provider_for(&config, &selection)?
             } else {
                 Arc::new(OpenAiProvider::from_env(cli.model)?)
@@ -135,7 +137,7 @@ fn main() -> Result<()> {
                 .with_approval_policy(approval_policy(&cli.approval))
                 .with_file_access(access)
                 .with_shell_sandbox(sandbox)
-                .with_context_window(cli.context_window);
+                .with_context_window(cli.context_window.or(metadata_window));
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),

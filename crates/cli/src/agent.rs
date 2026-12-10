@@ -19,6 +19,7 @@ pub struct Agent {
     config: Config,
     selection: Option<Selection>,
     selection_error: Option<String>,
+    context_window_override: Option<usize>,
 }
 
 impl Agent {
@@ -75,6 +76,7 @@ impl Agent {
             config,
             selection,
             selection_error,
+            context_window_override: None,
         })
     }
 
@@ -109,7 +111,12 @@ impl Agent {
         self.inner.set_approval_policy(policy);
     }
     pub fn set_context_window(&mut self, tokens: Option<usize>) {
-        self.inner.set_context_window(tokens);
+        self.context_window_override = tokens;
+        let metadata = self
+            .selection
+            .as_ref()
+            .and_then(|s| self.config.context_window(s));
+        self.inner.set_context_window(tokens.or(metadata));
     }
     pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
         self.inner.set_shell_sandbox(sandbox);
@@ -156,6 +163,7 @@ impl Agent {
             let provider = OpenAiProvider::from_env(None)?;
             self.model = provider.model().to_owned();
             self.inner.set_untracked_provider(Arc::new(provider));
+            self.inner.set_context_window(self.context_window_override);
             self.selection = None;
             self.selection_error = None;
         }
@@ -179,6 +187,10 @@ impl Agent {
         let provider = provider_for(&self.config, &selection)?;
         self.inner
             .set_provider(provider, serde_json::to_value(&selection)?)?;
+        self.inner.set_context_window(
+            self.context_window_override
+                .or_else(|| self.config.context_window(&selection)),
+        );
         self.model = format!(
             "{} / {}",
             self.config.resolve(&selection)?.name,
@@ -222,6 +234,7 @@ fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHa
         AgentEvent::ContextUsage {
             estimated_tokens,
             window,
+            window_is_fallback,
             last_input_tokens,
             last_output_tokens,
             compacted,
@@ -230,6 +243,7 @@ fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHa
                 let _ = ui.send(UiEvent::ContextUsage(
                     estimated_tokens,
                     window,
+                    window_is_fallback,
                     last_input_tokens,
                     last_output_tokens,
                     compacted,

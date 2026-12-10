@@ -10,6 +10,8 @@ pub struct Provider {
     pub models: Vec<String>,
     #[serde(default)]
     pub model_labels: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub model_context_windows: std::collections::HashMap<String, usize>,
     pub has_key: bool,
     #[serde(default)]
     pub kind: ProviderKind,
@@ -81,6 +83,14 @@ impl Config {
             let _ = std::fs::remove_file(backup);
         }
         Ok(())
+    }
+    pub fn context_window(&self, selection: &Selection) -> Option<usize> {
+        self.resolve(selection)
+            .ok()?
+            .model_context_windows
+            .get(&selection.model)
+            .copied()
+            .filter(|n| *n >= 1024)
     }
     pub fn resolve(&self, selection: &Selection) -> Result<&Provider> {
         let provider = self
@@ -347,6 +357,7 @@ mod tests {
                 base_url: "https://example.com/v1".into(),
                 models: vec!["m".into()],
                 model_labels: Default::default(),
+                model_context_windows: [("m".to_owned(), 128_000)].into_iter().collect(),
                 has_key: true,
                 kind: ProviderKind::Custom,
             }],
@@ -356,7 +367,19 @@ mod tests {
             }),
         };
         config.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path).unwrap().default, config.default);
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.default, config.default);
+        assert_eq!(
+            loaded.context_window(loaded.default.as_ref().unwrap()),
+            Some(128_000)
+        );
+        assert_eq!(
+            loaded.context_window(&Selection {
+                provider_id: "test".into(),
+                model: "unknown".into()
+            }),
+            None
+        );
         assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
         std::fs::remove_dir_all(dir).unwrap();
     }

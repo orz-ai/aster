@@ -17,6 +17,9 @@ use crate::FileAccess;
 
 pub use domain::AgentEventHandler;
 
+/// A compaction threshold for unknown models, not a claim about their context limit.
+const FALLBACK_CONTEXT_WINDOW: usize = 32_768;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalPolicy {
     Ask,
@@ -299,7 +302,8 @@ impl CodingAgent {
     fn emit_context_usage(&self, estimate: usize) {
         (self.on_event)(AgentEvent::ContextUsage {
             estimated_tokens: estimate,
-            window: self.context_window,
+            window: Some(self.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW)),
+            window_is_fallback: self.context_window.is_none(),
             last_input_tokens: self.last_usage.map(|(_, usage)| usage.input_tokens),
             last_output_tokens: self.last_usage.map(|(_, usage)| usage.output_tokens),
             compacted: self.context_summary.is_some(),
@@ -310,6 +314,7 @@ impl CodingAgent {
         &mut self,
         definitions: &[domain::ToolDefinition],
         cancel: &mut tokio::sync::watch::Receiver<bool>,
+        force: bool,
     ) -> Result<Option<Vec<Message>>> {
         let system = Message::System {
             text: system_prompt(&self.session.cwd, self.file_access.as_ref().ok()),
@@ -330,10 +335,8 @@ impl CodingAgent {
         };
         let mut messages = make_messages(&self.context_summary);
         let estimate = self.projected_context(&messages, definitions);
-        if self
-            .context_window
-            .is_some_and(|window| estimate >= window.saturating_mul(3) / 4)
-        {
+        let effective_window = self.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW);
+        if force || estimate >= effective_window.saturating_mul(3) / 4 {
             // Cut only at a user-turn boundary, keeping the first request verbatim
             // and the latest two turns complete (including all tool results).
             let boundaries: Vec<_> = self
@@ -343,10 +346,12 @@ impl CodingAgent {
                 .enumerate()
                 .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
                 .collect();
-            let cut = boundaries
-                .get(boundaries.len().saturating_sub(2))
-                .copied()
-                .unwrap_or(0);
+            let cut = if force {
+                boundaries.last().copied()
+            } else {
+                boundaries.get(boundaries.len().saturating_sub(2)).copied()
+            }
+            .unwrap_or(0);
             let start = self.context_summary.as_ref().map_or(1, |(i, _)| *i);
             if cut > start {
                 let mut prior = self
@@ -382,6 +387,7 @@ impl CodingAgent {
     }
 
     async fn run_turn(&mut self, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<bool> {
+        let mut overflow_recovered = false;
         for _ in 0..50 {
             if *cancel.borrow() {
                 return Ok(false);
@@ -390,7 +396,7 @@ impl CodingAgent {
                 .into_iter()
                 .filter(|definition| self.selected_tools.contains(&definition.name))
                 .collect();
-            let messages = match self.context_messages(&definitions, cancel).await? {
+            let messages = match self.context_messages(&definitions, cancel, false).await? {
                 Some(messages) => messages,
                 None => return Ok(false),
             };
@@ -413,10 +419,34 @@ impl CodingAgent {
                 response = self.provider.complete(
                     ModelRequest {
                         messages,
-                        tools: definitions,
+                        tools: definitions.clone(),
                     },
                     on_output,
-                ) => response?,
+                ) => response,
+            };
+            let response = match response {
+                Ok(response) => {
+                    overflow_recovered = false;
+                    response
+                }
+                Err(domain::BackendError::ContextLimit)
+                    if !overflow_recovered && partial.lock().unwrap().is_empty() =>
+                {
+                    let previous = self.context_summary.as_ref().map(|(cut, _)| *cut);
+                    if self
+                        .context_messages(&definitions, cancel, true)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                    if self.context_summary.as_ref().map(|(cut, _)| *cut) == previous {
+                        bail!("model context window exceeded; no older complete turns can be compacted. Start a new session or shorten the current request");
+                    }
+                    overflow_recovered = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
             let text = response.output.text();
             let calls: Vec<_> = response
@@ -1040,6 +1070,93 @@ mod tests {
         }
     }
 
+    struct OverflowProvider {
+        calls: Mutex<Vec<ModelRequest>>,
+        partial: bool,
+        always_overflow: bool,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for OverflowProvider {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            output: OutputHandler,
+        ) -> Result<ModelResponse, BackendError> {
+            let is_summary = matches!(request.messages.first(), Some(Message::System { text }) if text.starts_with("Summarize the supplied"));
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(request);
+            let n = calls.len();
+            if !is_summary && (n == 1 || self.always_overflow) {
+                if self.partial {
+                    output("partial".into());
+                }
+                return Err(BackendError::ContextLimit);
+            }
+            Ok(ModelResponse {
+                output: AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: if is_summary {
+                            "summary of older work"
+                        } else {
+                            "done"
+                        }
+                        .into(),
+                    }],
+                },
+                streamed: false,
+                usage: None,
+            })
+        }
+    }
+
+    fn overflow_session() -> Session {
+        let mut session = Session::new(std::env::current_dir().unwrap());
+        for text in ["first constraint", "older task", "newer task"] {
+            session.messages.push(Message::User { text: text.into() });
+            session.messages.push(Message::Assistant {
+                content: vec![ContentBlock::Text {
+                    text: "answer".into(),
+                }],
+            });
+        }
+        session
+    }
+
+    #[tokio::test]
+    async fn context_overflow_compacts_once_and_retries_without_losing_history() {
+        let provider = Arc::new(OverflowProvider {
+            calls: Mutex::new(vec![]),
+            partial: false,
+            always_overflow: false,
+        });
+        let session = overflow_session();
+        let old = session.messages.clone();
+        let mut agent = CodingAgent::new(provider.clone(), session, None, None, vec![]);
+        agent.turn("current").await.unwrap();
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].messages[1], old[0]);
+        assert!(
+            matches!(&calls[2].messages[2], Message::User { text } if text.contains("summary of older work"))
+        );
+        assert_eq!(&agent.session.messages[..old.len()], old);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_does_not_retry_partial_output_or_loop() {
+        for (partial, always, expected_calls) in [(true, false, 1), (false, true, 3)] {
+            let provider = Arc::new(OverflowProvider {
+                calls: Mutex::new(vec![]),
+                partial,
+                always_overflow: always,
+            });
+            let mut agent =
+                CodingAgent::new(provider.clone(), overflow_session(), None, None, vec![]);
+            assert!(agent.turn("current").await.is_err());
+            assert_eq!(provider.calls.lock().unwrap().len(), expected_calls);
+        }
+    }
+
     struct FailingSummaryProvider;
     #[async_trait::async_trait]
     impl ModelProvider for FailingSummaryProvider {
@@ -1091,7 +1208,8 @@ mod tests {
             e,
             AgentEvent::ContextUsage {
                 estimated_tokens: 1284,
-                window: None,
+                window: Some(FALLBACK_CONTEXT_WINDOW),
+                window_is_fallback: true,
                 last_input_tokens: Some(1234),
                 last_output_tokens: Some(50),
                 ..
@@ -1106,7 +1224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_model_window_does_not_trigger_assumed_limit() {
+    async fn unknown_model_window_uses_fallback_compaction_threshold() {
         let provider = Arc::new(FakeProvider {
             requests: Mutex::new(Vec::new()),
         });
@@ -1118,8 +1236,8 @@ mod tests {
         }
         let mut agent = CodingAgent::new(provider.clone(), session, None, None, vec![]);
         agent.turn("continue").await.unwrap();
-        assert_eq!(provider.requests.lock().unwrap().len(), 1);
-        assert!(agent.context_summary.is_none());
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert!(agent.context_summary.is_some());
     }
 
     #[tokio::test]
@@ -1143,7 +1261,10 @@ mod tests {
         );
         agent.set_context_window(Some(4096));
         let (_sender, mut cancel) = tokio::sync::watch::channel(false);
-        let error = agent.context_messages(&[], &mut cancel).await.unwrap_err();
+        let error = agent
+            .context_messages(&[], &mut cancel, false)
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("summarization failed"));
         assert_eq!(agent.session.messages, original);
         assert!(agent.context_summary.is_none());

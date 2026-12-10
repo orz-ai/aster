@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
-    ContextUsage(usize, Option<usize>, Option<u64>, Option<u64>, bool),
+    ContextUsage(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool),
     ToolStart {
         name: String,
         arguments: String,
@@ -162,7 +162,7 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
-    context_usage: Option<(usize, Option<usize>, Option<u64>, Option<u64>, bool)>,
+    context_usage: Option<(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool)>,
     approval: Option<ApprovalPrompt>,
 }
 
@@ -363,6 +363,17 @@ impl App {
                 .map(str::to_owned)
                 .collect(),
             model_labels: Default::default(),
+            model_context_windows: self
+                .config
+                .providers
+                .iter()
+                .find(|p| {
+                    p.id == form.id
+                        && p.base_url.trim_end_matches('/')
+                            == form.fields[1].trim().trim_end_matches('/')
+                })
+                .map(|p| p.model_context_windows.clone())
+                .unwrap_or_default(),
             has_key: !key.is_empty() || (form.had_key && !form.clear_key),
             kind: providers::ProviderKind::Custom,
         };
@@ -659,8 +670,8 @@ impl App {
                 }
             }
             UiEvent::Notice(text) => self.notice(text),
-            UiEvent::ContextUsage(used, window, input, output, compacted) => {
-                self.context_usage = Some((used, window, input, output, compacted))
+            UiEvent::ContextUsage(used, window, fallback, input, output, compacted) => {
+                self.context_usage = Some((used, window, fallback, input, output, compacted))
             }
             UiEvent::Approval(request, reply) => {
                 self.approval = Some(ApprovalPrompt {
@@ -1531,9 +1542,14 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(
                 app.context_usage.map_or_else(
-                    || " 上下文: 待统计（窗口未设置） ".into(),
-                    |(used, window, input, output, compacted)| {
+                    || " 上下文: 待统计 ".into(),
+                    |(used, window, fallback, input, output, compacted)| {
                         let window = window.map_or_else(|| "未设置".into(), |n| n.to_string());
+                        let window = if fallback {
+                            format!("{window}(保守阈值)")
+                        } else {
+                            window
+                        };
                         let reported = match (input, output) {
                             (Some(i), Some(o)) => format!(" 上次输入 {i} 输出 {o}"),
                             _ => " 用量未返回".into(),
