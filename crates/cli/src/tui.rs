@@ -1179,6 +1179,8 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    let popup_fg = Color::Rgb(230, 234, 235);
+    let popup_bg = Color::Rgb(30, 34, 36);
     let area = frame.area();
     let home = app.messages.is_empty() && !app.busy;
     let input_width = if home { area.width.min(76) } else { area.width }
@@ -1427,7 +1429,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         if index == app.slash_selected {
                             Style::default().fg(accent).add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(Color::White)
+                            Style::default().fg(popup_fg)
                         },
                     )
                 })
@@ -1440,7 +1442,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(accent)),
                     )
-                    .style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)),
+                    .style(Style::default().bg(popup_bg).fg(popup_fg)),
                 popup,
             );
         }
@@ -1449,7 +1451,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let area = centered(60, 12, area);
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
-            .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)), area);
+            .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
         let popup = centered(58, 8, area);
@@ -1462,7 +1464,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1479,7 +1481,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1504,7 +1506,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == picker.selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1518,7 +1520,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             area,
         );
     }
@@ -1554,7 +1556,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if i == form.field {
                     Style::default().fg(accent)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
             lines.push(Line::from(""));
@@ -1577,7 +1579,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1610,7 +1612,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == picker.selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1626,7 +1628,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1802,6 +1804,20 @@ mod tests {
         app.input = "/".into();
         app.cursor = 1;
         app.reset_slash_selection();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (row, column) = buffer
+            .content()
+            .chunks(80)
+            .enumerate()
+            .find_map(|(row, cells)| {
+                let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+                text.find("/resume").map(|column| (row, column))
+            })
+            .expect("unselected command should be visible");
+        let cell = &buffer[(column as u16, row as u16)];
+        assert_eq!(cell.fg, Color::Rgb(230, 234, 235));
+        assert_eq!(cell.bg, Color::Rgb(30, 34, 36));
         for _ in 0..SLASH_COMMANDS.len() {
             assert!(app.move_slash_selection(true));
         }
