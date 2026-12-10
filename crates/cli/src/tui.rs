@@ -1545,7 +1545,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 48.min(layout[1].width),
                 height,
             );
-            frame.render_widget(Clear, popup);
+            clear_popup(frame, popup);
             let visible = height.saturating_sub(2) as usize;
             let start = app.slash_selected.saturating_add(1).saturating_sub(visible);
             let lines: Vec<_> = matches
@@ -1592,7 +1592,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(selected) = app.connect_picker {
         let popup = centered(58, 8, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let choices = ["Custom", "Continue with ChatGPT"];
         let mut lines = vec![Line::from("")];
         for (index, label) in choices.iter().enumerate() {
@@ -1663,7 +1663,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(form) = &app.provider_form {
         let popup = centered(76, 15, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let labels = [
             "服务商名称",
             "Base URL",
@@ -1722,7 +1722,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(picker) = &app.model_picker {
         let popup = centered(76, 18, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let matches = picker.filtered();
         let visible = popup.height.saturating_sub(5) as usize;
         let start = picker.selected.saturating_add(1).saturating_sub(visible);
@@ -1771,7 +1771,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(approval) = &app.approval {
         let popup = centered(90, 20, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         if popup.width < 44 || popup.height < 10 {
             frame.render_widget(
                 Paragraph::new("终端过小，请放大至 44×10 后审批；Esc 停止")
@@ -1838,6 +1838,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
         );
     }
 }
+// A wide character in the background can start just before the popup and
+// occupy its first column. Clear a small gutter as well, so buffer diffing
+// cannot skip the popup border as the trailing half of that character.
+fn clear_popup(frame: &mut Frame, popup: Rect) {
+    let left = popup.x.saturating_sub(2).max(frame.area().x);
+    frame.render_widget(
+        Clear,
+        Rect::new(left, popup.y, popup.width + popup.x - left, popup.height),
+    );
+}
+
 fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -1853,6 +1864,50 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn popup_border_covers_wide_characters_from_chat() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let popup = centered(45, 10, Rect::new(0, 0, 100, 24));
+        // The character starting immediately left of the popup spans its first column.
+        let mut background = " ".repeat((popup.x - 1) as usize);
+        background.push_str("你后面的文字");
+        background = vec![background; 24].join("\n");
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(background.as_str()), frame.area()))
+            .unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new(background.as_str()), frame.area());
+                clear_popup(frame, popup);
+                frame.render_widget(Block::default().borders(Borders::ALL), popup);
+            })
+            .unwrap();
+        for row in popup.y..popup.y + popup.height {
+            let expected = if row == popup.y {
+                "┌"
+            } else if row == popup.y + popup.height - 1 {
+                "└"
+            } else {
+                "│"
+            };
+            assert_eq!(
+                terminal.backend().buffer()[(popup.x, row)].symbol(),
+                expected
+            );
+        }
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(background.as_str()), frame.area()))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(popup.x - 1, popup.y)].symbol(),
+            "你"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(popup.x + 1, popup.y)].symbol(),
+            "后"
+        );
+    }
 
     #[test]
     fn recognizes_multiline_keys_without_changing_plain_enter() {
