@@ -86,12 +86,15 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 终端界面中，Enter 发送消息，Shift+Enter 换行；如果终端无法区分 Shift+Enter，可以使用 Ctrl+J 换行。回复过程中按 Esc 可停止当前回复并继续对话；工具已产生的更改不会撤销，子进程或后台进程也可能继续运行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
 
+底部状态栏会根据终端宽度精简显示；token 数以缩写形式显示估算值，`*` 表示使用保守阈值，`+` 表示已压缩。输入 `/status` 查看完整数字和模型名称。
+
 | 命令 | 用途 |
 | --- | --- |
 | `/connect` | 添加或编辑供应商，或在 Windows 上登录 ChatGPT。 |
 | `/providers` | 列出供应商；`/providers delete NAME` 删除指定供应商。 |
 | `/models` | 选择模型；按 Shift+D 设置默认模型。 |
 | `/settings` | 查看当前模型和默认模型。 |
+| `/status` | 查看完整模型名称和上下文用量详情。 |
 | `/sessions` 或 `/resume` | 搜索并切换会话。 |
 | `/session`、`/new`、`/help`、`/exit` | 查看当前会话、新建会话、显示帮助或退出。 |
 | `/refresh-models` | 为已授权的 ChatGPT 账号重新获取模型列表。 |

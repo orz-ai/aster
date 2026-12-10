@@ -24,6 +24,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
@@ -111,6 +112,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/models", "选择模型"),
     ("/refresh-models", "刷新 ChatGPT 模型列表"),
     ("/settings", "查看配置"),
+    ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
     ("/clear", "新建会话"),
     ("/help", "帮助"),
@@ -427,6 +429,30 @@ impl App {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "尚未保存".into())
+            ));
+        } else if prompt == "/status" {
+            let context = match self.context_usage {
+                Some((used, window, fallback, input, output, compacted)) => {
+                    let window = window.map_or_else(|| "未知".into(), |n| n.to_string());
+                    let label = if fallback {
+                        "保守压缩阈值，并非模型实际窗口"
+                    } else {
+                        "配置或供应商提供的窗口"
+                    };
+                    let usage = match (input, output) {
+                        (Some(i), Some(o)) => format!("上次供应商用量: 输入 {i} · 输出 {o} token"),
+                        _ => "上次供应商用量: 未返回".into(),
+                    };
+                    format!(
+                        "当前上下文: 约 {used} token{}\n窗口: {window} token（{label}）\n{usage}",
+                        if compacted { "（已压缩）" } else { "" }
+                    )
+                }
+                None => "上下文: 尚未统计，发送消息后更新".into(),
+            };
+            self.notice(format!(
+                "当前模型: {}\n{}\n快捷键: Enter 发送 · Ctrl+J 换行 · Esc 停止 · /help 帮助",
+                self.model, context
             ));
         } else if prompt == "/connect" {
             self.connect_picker = Some(0);
@@ -1330,6 +1356,95 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     result
 }
 
+// Footer details are available through /status; this row adapts to terminal width.
+fn compact_tokens(value: usize) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1000..=9999 => format!("{:.1}k", value as f64 / 1000.0),
+        10_000..=999_999 => format!("{:.0}k", value as f64 / 1000.0),
+        _ => format!("{:.1}M", value as f64 / 1_000_000.0),
+    }
+}
+
+fn clip_columns(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let n = grapheme.width();
+        if used + n > width - 3 {
+            break;
+        }
+        result.push_str(grapheme);
+        used += n;
+    }
+    result.push_str("...");
+    result
+}
+
+fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let context = match app.context_usage {
+        Some((used, window, fallback, _, _, compacted)) => {
+            let limit = window.map_or_else(|| "?".into(), compact_tokens);
+            format!(
+                "~{}/{limit}{}{}",
+                compact_tokens(used),
+                if fallback { "*" } else { "" },
+                if compacted { "+" } else { "" }
+            )
+        }
+        None => "--".into(),
+    };
+    let context = if width >= 40 {
+        format!("上下文 {context}")
+    } else {
+        context
+    };
+    let hint = if app.busy && app.cancel_turn.is_some() {
+        "Esc 停止"
+    } else if width >= 80 {
+        "/status · /help"
+    } else {
+        "/help"
+    };
+    let show_hint = (app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
+        || width >= context.width() + hint.width() + 12;
+    let hint_width = if show_hint { hint.width() + 3 } else { 0 };
+    let content_width = width.saturating_sub(hint_width);
+    let context = clip_columns(&context, content_width);
+    let remaining = content_width.saturating_sub(context.width());
+    let model = app
+        .model
+        .rsplit_once(" / ")
+        .map_or(app.model.as_str(), |(_, model)| model);
+    let model = model
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let model_width = remaining.saturating_sub(3);
+    let mut spans = vec![Span::styled(context, Style::default().fg(muted))];
+    if model_width > 3 && !model.is_empty() {
+        spans.push(Span::styled(" · ", Style::default().fg(muted)));
+        spans.push(Span::styled(
+            clip_columns(&model, model_width),
+            Style::default().fg(accent),
+        ));
+    }
+    if show_hint {
+        spans.push(Span::styled(" · ", Style::default().fg(muted)));
+        spans.push(Span::styled(hint.to_owned(), Style::default().fg(muted)));
+    }
+    Line::from(spans)
+}
+
 fn draw(frame: &mut Frame, app: &mut App) {
     let popup_fg = Color::Rgb(230, 234, 235);
     let popup_bg = Color::Rgb(30, 34, 36);
@@ -1539,35 +1654,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         frame.set_cursor_position((inner.x + 2 + col, inner.y + row));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                app.context_usage.map_or_else(
-                    || " 上下文: 待统计 ".into(),
-                    |(used, window, fallback, input, output, compacted)| {
-                        let window = window.map_or_else(|| "未设置".into(), |n| n.to_string());
-                        let window = if fallback {
-                            format!("{window}(保守阈值)")
-                        } else {
-                            window
-                        };
-                        let reported = match (input, output) {
-                            (Some(i), Some(o)) => format!(" 上次输入 {i} 输出 {o}"),
-                            _ => " 用量未返回".into(),
-                        };
-                        format!(
-                            " 上下文估算 {used}/{window}{reported}{} ",
-                            if compacted { " 已压缩" } else { "" }
-                        )
-                    },
-                ),
-                Style::default().fg(muted),
-            ),
-            Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
-            Span::styled(
-                "  Enter 发送  ·  Ctrl+J 换行  ·  滚轮滚动  ·  /help 帮助  ·  Ctrl+C 退出",
-                Style::default().fg(muted),
-            ),
-        ])),
+        Paragraph::new(footer_line(app, layout[3].width as usize, accent, muted)),
         layout[3],
     );
     if app.input.starts_with('/')
@@ -1627,9 +1714,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if app.help {
-        let area = centered(60, 12, area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
+        let area = centered(60, 17, area);
+        clear_popup(frame, area);
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
@@ -1906,6 +1993,71 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn footer_adapts_to_width_and_status_preserves_full_details() {
+        let model = "ChatGPT (example) / 模型👩‍💻-very-long-name-for-testing";
+        let mut app = App {
+            model: model.into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            approval: None,
+            context_usage: Some((12_345, Some(32_768), true, Some(4567), Some(890), true)),
+        };
+        for width in 1..=120 {
+            let line = footer_line(&app, width, Color::Cyan, Color::Gray);
+            assert!(line.width() <= width, "footer overflows {width}: {line:?}");
+            let mut terminal = Terminal::new(TestBackend::new(width as u16, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    f.render_widget(Paragraph::new(line), Rect::new(0, 1, area.width, 1));
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for col in 0..width as u16 {
+                assert_eq!(buffer[(col, 0)].symbol(), " ");
+                assert_eq!(buffer[(col, 2)].symbol(), " ");
+            }
+        }
+        let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
+        assert!(wide.contains("~12k/33k*+"));
+        assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
+        assert!(wide.contains("/status"));
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        app.busy = true;
+        app.cancel_turn = Some(cancel);
+        let busy = footer_line(&app, 30, Color::Cyan, Color::Gray).to_string();
+        assert!(busy.contains("Esc 停止"));
+        app.busy = false;
+        app.cancel_turn = None;
+        let (sender, _receiver) = mpsc::channel();
+        app.input = "/status".into();
+        app.submit(&sender).unwrap();
+        let details = &app.messages.last().unwrap().text;
+        assert!(details.contains(model));
+        assert!(details.contains("12345"));
+        assert!(details.contains("32768"));
+        assert!(details.contains("保守压缩阈值"));
+        assert!(details.contains("4567"));
+        assert!(details.contains("890"));
+        assert!(details.contains("已压缩"));
+    }
 
     #[test]
     fn popup_border_covers_wide_characters_from_chat() {

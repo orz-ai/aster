@@ -84,12 +84,15 @@ Roots must already exist and are resolved to their actual paths at startup. Use 
 
 In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Press Esc while a response is running to stop it and continue the conversation; already executed tool effects remain, and detached or child processes may continue running. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
+The footer adapts to terminal width. Counts are compact estimates (`*` marks the fallback threshold and `+` indicates compaction); use `/status` for exact displayed values and the full model name.
+
 | Command | Purpose |
 | --- | --- |
 | `/connect` | Add or edit a provider, or sign in with ChatGPT on Windows. |
 | `/providers` | List providers; `/providers delete NAME` removes one. |
 | `/models` | Select a model; Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
+| `/status` | Show the full model name and context usage details. |
 | `/sessions` or `/resume` | Search and switch sessions. |
 | `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
 | `/refresh-models` | Retry fetching models for an authorized ChatGPT account. |
