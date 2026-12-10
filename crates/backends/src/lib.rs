@@ -1,4 +1,5 @@
 mod responses;
+mod retry;
 mod streaming;
 
 pub use responses::ResponsesProvider;
@@ -18,10 +19,9 @@ pub struct OpenAiProvider {
     model: String,
 }
 
+#[cfg(test)]
 fn model_request_error(error: reqwest::Error) -> BackendError {
-    // URLs can contain credentials or query parameters; retain the cause, not the URL.
-    let error = anyhow::Error::new(error.without_url());
-    BackendError::Request(format!("send model request: {error:#}"))
+    retry::network_error(error, "send model request")
 }
 
 impl OpenAiProvider {
@@ -96,21 +96,10 @@ impl ModelProvider for OpenAiProvider {
         } else {
             request.bearer_auth(&self.api_key)
         };
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(model_request_error)?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(BackendError::Request(format!(
-                "model request failed ({status}): {body}"
-            )));
-        }
+        let response = retry::send(request.json(&body)).await?;
         let (message, streamed) = streaming::read_message(response, &on_output)
             .await
-            .map_err(|error| BackendError::Request(format!("{error:#}")))?;
+            .map_err(retry::stream_error)?;
         Ok(ModelResponse {
             output: parse_assistant(&Value::Object(message)).map_err(|error| {
                 BackendError::Request(format!("invalid model response: {error:#}"))

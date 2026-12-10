@@ -98,6 +98,10 @@ Sessions are saved under `.aster/sessions` in the current directory. Use `--cont
 
 In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
 
+### Network retries
+
+Model requests distinguish authentication failures, rate limits, timeouts, connection errors, and server errors. Before a response starts, Aster retries timeouts, connection failures, HTTP 408/429 and 500/502/503/504 up to twice with exponential backoff. It respects `Retry-After`; if the requested wait exceeds 30 seconds, it reports the error instead of retrying early. Authentication and certificate errors are not retried. Once a response begins, failures are reported without replaying the request, avoiding duplicate streamed text or tool calls. Esc can cancel a request or a retry wait. A retry may still incur provider charges if the earlier request was processed before the connection failed.
+
 ### Long conversations
 
 The status line shows an estimated context size, not provider-reported token usage. The default context window is 32,768 tokens; set the actual model limit with `--context-window 128000`. Near the configured limit, Aster asks the model to summarize older turns, preserves the first user message and recent complete turns, and keeps the full original session log. Summaries can omit details, so repeat critical constraints when needed. Summarization uses a model request and may incur cost. If it fails or the remaining context is still too large, Aster stops rather than silently discarding history. Estimates and limits vary by model; adjust the setting for your provider.

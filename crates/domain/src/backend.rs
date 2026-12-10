@@ -84,6 +84,18 @@ pub enum BackendError {
     Request(String),
     #[error("backend is not configured: {0}")]
     NotConfigured(String),
+    #[error("model request timed out: {0}")]
+    Timeout(String),
+    #[error("model rate limit (HTTP {status}): {detail}")]
+    RateLimited { status: u16, detail: String },
+    #[error("model authentication or permission denied (HTTP {status})")]
+    Authentication { status: u16 },
+    #[error("model server error (HTTP {status}): {detail}")]
+    Server { status: u16, detail: String },
+    #[error("model network error: {0}")]
+    Network(String),
+    #[error("model request rejected (HTTP {status})")]
+    Http { status: u16 },
 }
 
 #[async_trait]
