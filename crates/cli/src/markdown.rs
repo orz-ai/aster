@@ -120,11 +120,7 @@ pub fn render(markdown: &str, width: usize) -> Vec<Line<'static>> {
                 };
                 out.write_with_style(&heading, Style::default().fg(Color::DarkGray));
                 out.end_line();
-                push_style(
-                    &mut out,
-                    &mut styles,
-                    Style::default().fg(Color::Rgb(200, 210, 200)),
-                );
+                push_style(&mut out, &mut styles, Style::default());
             }
             Event::End(TagEnd::CodeBlock) => {
                 pop_style(&mut out, &mut styles);
@@ -170,11 +166,8 @@ pub fn render(markdown: &str, width: usize) -> Vec<Line<'static>> {
             }
             Event::Code(text) => out.write_with_style(
                 &text,
-                out.style.patch(
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .bg(Color::Rgb(45, 48, 49)),
-                ),
+                out.style
+                    .patch(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
             ),
             Event::SoftBreak => out.write(" "),
             Event::HardBreak => out.newline(),
@@ -223,7 +216,7 @@ impl Writer {
             column: 0,
             lines: Vec::new(),
             spans: Vec::new(),
-            style: Style::default().fg(Color::White),
+            style: Style::default(),
         }
     }
     fn write(&mut self, text: &str) {
@@ -319,7 +312,9 @@ mod tests {
         assert!(lines
             .iter()
             .flat_map(|l| &l.spans)
-            .any(|s| s.content == "cargo test" && s.style.fg == Some(Color::Yellow)));
+            .any(|s| s.content == "cargo test"
+                && s.style.add_modifier.contains(Modifier::UNDERLINED)
+                && s.style.bg.is_none()));
     }
     #[test]
     fn renders_fenced_code_links_and_tables() {
@@ -328,6 +323,13 @@ mod tests {
         assert!(output.contains("文档 (https://example.com)"));
         assert!(output.contains("┌─ rust"));
         assert!(output.contains("fn main() {}"));
+        let code = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == "fn main() {}")
+            .unwrap();
+        assert_eq!(code.style.fg, None);
+        assert!(code.style.bg.is_none());
         assert!(!output.contains("```"));
         assert!(output.contains("名称 │ 值"));
         assert!(output.contains("a │ b"));

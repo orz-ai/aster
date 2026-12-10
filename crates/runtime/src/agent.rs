@@ -237,7 +237,7 @@ impl CodingAgent {
 }
 
 fn system_prompt(cwd: &Path) -> String {
-    let mut prompt = format!("You are aster, a coding assistant working in {}. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results. Use PowerShell on Windows.", cwd.display());
+    let mut prompt = format!("You are aster, a coding assistant working in {}. The current execution environment is {} ({}). The bash tool executes commands using {}; write commands for that shell and environment. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results.", cwd.display(), std::env::consts::OS, std::env::consts::ARCH, tools::shell_description());
     if let Ok(instructions) = std::fs::read_to_string(cwd.join("AGENTS.md")) {
         prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
         prompt.push_str(&instructions);
@@ -288,6 +288,17 @@ mod tests {
         agent.set_event_handler(Arc::new(move |event| collected.lock().unwrap().push(event)));
         agent.turn("question").await.unwrap();
         let requests = provider.requests.lock().unwrap();
+        let Message::System { text } = &requests[0].messages[0] else {
+            panic!("expected system prompt");
+        };
+        assert!(text.contains(std::env::consts::OS));
+        assert!(text.contains(std::env::consts::ARCH));
+        assert!(text.contains(tools::shell_description()));
+        let shell_tool = tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "bash")
+            .unwrap();
+        assert!(shell_tool.description.contains(tools::shell_description()));
         assert_eq!(requests[0].tools.len(), 1);
         assert_eq!(requests[0].tools[0].name, "read");
         assert_eq!(
