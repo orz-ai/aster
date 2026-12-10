@@ -108,7 +108,7 @@ impl Agent {
     pub fn set_approval_policy(&mut self, policy: runtime::ApprovalPolicy) {
         self.inner.set_approval_policy(policy);
     }
-    pub fn set_context_window(&mut self, tokens: usize) {
+    pub fn set_context_window(&mut self, tokens: Option<usize>) {
         self.inner.set_context_window(tokens);
     }
     pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
@@ -222,10 +222,18 @@ fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHa
         AgentEvent::ContextUsage {
             estimated_tokens,
             window,
+            last_input_tokens,
+            last_output_tokens,
             compacted,
         } => {
             if let Some(ui) = &ui {
-                let _ = ui.send(UiEvent::ContextUsage(estimated_tokens, window, compacted));
+                let _ = ui.send(UiEvent::ContextUsage(
+                    estimated_tokens,
+                    window,
+                    last_input_tokens,
+                    last_output_tokens,
+                    compacted,
+                ));
             }
         }
         AgentEvent::TextDelta(text) => {

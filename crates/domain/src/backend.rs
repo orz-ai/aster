@@ -26,8 +26,16 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub output: AssistantMessage,
+    #[serde(default)]
+    pub usage: Option<ModelUsage>,
     /// Whether text was already delivered through the output handler.
     pub streamed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

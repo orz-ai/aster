@@ -29,7 +29,9 @@ pub enum AgentEvent {
     TextDelta(String),
     ContextUsage {
         estimated_tokens: usize,
-        window: usize,
+        window: Option<usize>,
+        last_input_tokens: Option<u64>,
+        last_output_tokens: Option<u64>,
         compacted: bool,
     },
     AssistantMessage {

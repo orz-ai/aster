@@ -62,8 +62,8 @@ struct Cli {
     #[arg(long, global = true, requires = "sandbox", value_parser = ["off", "on"])]
     sandbox_network: Option<String>,
     /// Estimated model context window in tokens (set to match your model).
-    #[arg(long, global = true, default_value_t = 32768)]
-    context_window: usize,
+    #[arg(long, global = true)]
+    context_window: Option<usize>,
     /// Enable only the listed tools: read, write, edit, bash.
     #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
     tools: Option<Vec<String>>,
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    if cli.context_window < 1024 {
+    if cli.context_window.is_some_and(|n| n < 1024) {
         anyhow::bail!("--context-window must be at least 1024");
     }
 

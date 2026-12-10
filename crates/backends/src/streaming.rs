@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use domain::OutputHandler;
+use domain::{ModelUsage, OutputHandler};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ struct ToolCall {
 pub async fn read_message(
     response: reqwest::Response,
     on_output: &OutputHandler,
-) -> Result<(Map<String, Value>, bool)> {
+) -> Result<(Map<String, Value>, bool, Option<ModelUsage>)> {
     let is_stream = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -30,13 +30,14 @@ pub async fn read_message(
             .and_then(Value::as_object)
             .context("model response has no assistant message")?
             .clone();
-        return Ok((message, false));
+        return Ok((message, false, usage(&value)));
     }
     let mut stream = response.bytes_stream();
     let mut pending = Vec::new();
     let mut text = String::new();
     let mut calls = BTreeMap::<u64, ToolCall>::new();
     let mut done = false;
+    let mut token_usage = None;
     while let Some(chunk) = stream.next().await {
         pending.extend_from_slice(&chunk.context("read model stream")?);
         while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
@@ -53,6 +54,9 @@ pub async fn read_message(
                 break;
             }
             let event: Value = serde_json::from_str(data).context("invalid model stream event")?;
+            if let Some(reported) = usage(&event) {
+                token_usage = Some(reported);
+            }
             if let Some(error) = event.get("error") {
                 bail!("model stream error: {error}");
             }
@@ -101,5 +105,43 @@ pub async fn read_message(
     if !calls.is_empty() {
         message.insert("tool_calls".into(), Value::Array(calls.into_values().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect()));
     }
-    Ok((message, true))
+    Ok((message, true, token_usage))
+}
+
+pub(crate) fn usage(value: &Value) -> Option<ModelUsage> {
+    let usage = value.get("usage")?;
+    let input = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))?
+        .as_u64()?;
+    let output = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))?
+        .as_u64()?;
+    Some(ModelUsage {
+        input_tokens: input,
+        output_tokens: output,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_usage_from_chat_and_responses_payloads() {
+        let expected = Some(ModelUsage {
+            input_tokens: 123,
+            output_tokens: 17,
+        });
+        assert_eq!(
+            usage(&json!({"usage":{"prompt_tokens":123,"completion_tokens":17}})),
+            expected
+        );
+        assert_eq!(
+            usage(&json!({"usage":{"input_tokens":123,"output_tokens":17}})),
+            expected
+        );
+        assert_eq!(usage(&json!({"choices":[]})), None);
+        assert_eq!(usage(&json!({"usage":{"prompt_tokens":123}})), None);
+    }
 }

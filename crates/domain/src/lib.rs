@@ -5,8 +5,8 @@ pub mod model;
 
 pub use backend::{
     AgentEventHandler, AgentRunner, AssistantMessage, BackendError, ContentBlock, Message,
-    ModelProvider, ModelRequest, ModelResponse, OutputHandler, ToolCall, ToolDefinition,
-    ToolResult,
+    ModelProvider, ModelRequest, ModelResponse, ModelUsage, OutputHandler, ToolCall,
+    ToolDefinition, ToolResult,
 };
 pub use evaluator::Evaluator;
 pub use event::{AgentEvent, HarnessEvent};

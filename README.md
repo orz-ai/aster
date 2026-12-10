@@ -104,7 +104,9 @@ Model requests distinguish authentication failures, rate limits, timeouts, conne
 
 ### Long conversations
 
-The status line shows an estimated context size, not provider-reported token usage. The default context window is 32,768 tokens; set the actual model limit with `--context-window 128000`. Near the configured limit, Aster asks the model to summarize older turns, preserves the first user message and recent complete turns, and keeps the full original session log. Summaries can omit details, so repeat critical constraints when needed. Summarization uses a model request and may incur cost. If it fails or the remaining context is still too large, Aster stops rather than silently discarding history. Estimates and limits vary by model; adjust the setting for your provider.
+The status line distinguishes estimated current context from the input and output token counts reported by the provider for the last request. When usage is available, Aster uses it as a baseline and estimates subsequent messages; without it, the entire count is a rough estimate. This is not a model-specific tokenizer and is not a billing figure. ChatGPT Responses usage and non-streaming OpenAI-compatible usage are captured when returned. For streaming Chat Completions, Aster requests usage on the official OpenAI endpoint; set `ASTER_REQUEST_USAGE=1` for compatible providers that support `stream_options.include_usage`. Some providers omit usage or reject this option. In PowerShell, set it with `$env:ASTER_REQUEST_USAGE="1"` before starting Aster.
+
+Model context limits are not reliably exposed by every provider, so the window is shown as unknown until explicitly configured, for example `--context-window 128000`. Automatic compaction only runs when a window is configured. It preserves the first user message and recent complete turns and keeps the full session log; summaries can miss details and incur an extra model request. A provider can still reject a request that exceeds its real limit because context counts are estimates.
 
 ### Shell sandbox
 

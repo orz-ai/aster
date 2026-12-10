@@ -19,7 +19,7 @@ pub struct CodingAgentRunner {
     approval_policy: ApprovalPolicy,
     file_access: Option<FileAccess>,
     shell_sandbox: crate::ShellSandbox,
-    context_window: usize,
+    context_window: Option<usize>,
 }
 
 impl CodingAgentRunner {
@@ -35,7 +35,7 @@ impl CodingAgentRunner {
             approval_policy: ApprovalPolicy::Ask,
             file_access: None,
             shell_sandbox: crate::ShellSandbox::Off,
-            context_window: 32_768,
+            context_window: None,
         }
     }
 
@@ -48,7 +48,7 @@ impl CodingAgentRunner {
         self
     }
 
-    pub fn with_context_window(mut self, tokens: usize) -> Self {
+    pub fn with_context_window(mut self, tokens: Option<usize>) -> Self {
         self.context_window = tokens;
         self
     }
@@ -167,6 +167,7 @@ mod tests {
             Ok(ModelResponse {
                 output,
                 streamed: false,
+                usage: None,
             })
         }
     }

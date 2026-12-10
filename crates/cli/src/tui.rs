@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
-    ContextUsage(usize, usize, bool),
+    ContextUsage(usize, Option<usize>, Option<u64>, Option<u64>, bool),
     ToolStart {
         name: String,
         arguments: String,
@@ -162,7 +162,7 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
-    context_usage: Option<(usize, usize, bool)>,
+    context_usage: Option<(usize, Option<usize>, Option<u64>, Option<u64>, bool)>,
     approval: Option<ApprovalPrompt>,
 }
 
@@ -614,6 +614,7 @@ impl App {
             }
             UiEvent::ModelChanged(result) => {
                 self.busy = false;
+                self.context_usage = None;
                 match result {
                     Ok(model) => {
                         self.model = model.clone();
@@ -658,8 +659,8 @@ impl App {
                 }
             }
             UiEvent::Notice(text) => self.notice(text),
-            UiEvent::ContextUsage(used, window, compacted) => {
-                self.context_usage = Some((used, window, compacted))
+            UiEvent::ContextUsage(used, window, input, output, compacted) => {
+                self.context_usage = Some((used, window, input, output, compacted))
             }
             UiEvent::Approval(request, reply) => {
                 self.approval = Some(ApprovalPrompt {
@@ -1530,11 +1531,16 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(
                 app.context_usage.map_or_else(
-                    || " 上下文: 待估算 ".into(),
-                    |(used, window, compacted)| {
+                    || " 上下文: 待统计（窗口未设置） ".into(),
+                    |(used, window, input, output, compacted)| {
+                        let window = window.map_or_else(|| "未设置".into(), |n| n.to_string());
+                        let reported = match (input, output) {
+                            (Some(i), Some(o)) => format!(" 上次输入 {i} 输出 {o}"),
+                            _ => " 用量未返回".into(),
+                        };
                         format!(
-                            " 上下文: 约 {used}/{window}{} ",
-                            if compacted { "（已压缩）" } else { "" }
+                            " 上下文估算 {used}/{window}{reported}{} ",
+                            if compacted { " 已压缩" } else { "" }
                         )
                     },
                 ),

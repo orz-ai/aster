@@ -81,6 +81,13 @@ impl ModelProvider for OpenAiProvider {
         self.validate()?;
         let messages: Vec<Value> = request.messages.iter().map(openai_message).collect();
         let mut body = json!({"model": self.model, "stream": true, "messages": messages});
+        // Request usage only for the official endpoint or when explicitly enabled;
+        // many OpenAI-compatible providers reject unknown stream options.
+        if self.base_url == "https://api.openai.com/v1"
+            || std::env::var("ASTER_REQUEST_USAGE").as_deref() == Ok("1")
+        {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if !request.tools.is_empty() {
             let tools: Vec<_> = request.tools.into_iter().map(|tool| json!({
                 "type":"function",
@@ -97,7 +104,7 @@ impl ModelProvider for OpenAiProvider {
             request.bearer_auth(&self.api_key)
         };
         let response = retry::send(request.json(&body)).await?;
-        let (message, streamed) = streaming::read_message(response, &on_output)
+        let (message, streamed, usage) = streaming::read_message(response, &on_output)
             .await
             .map_err(retry::stream_error)?;
         Ok(ModelResponse {
@@ -105,6 +112,7 @@ impl ModelProvider for OpenAiProvider {
                 BackendError::Request(format!("invalid model response: {error:#}"))
             })?,
             streamed,
+            usage,
         })
     }
 }

@@ -138,6 +138,7 @@ impl ModelProvider for ResponsesProvider {
         let mut stream = response.bytes_stream();
         let mut pending = Vec::new();
         let mut completed = None;
+        let mut usage = None;
         while let Some(chunk) = stream.next().await {
             pending.extend_from_slice(&chunk.map_err(|error| {
                 crate::retry::network_error(error, "reading Responses stream (not retried)")
@@ -162,6 +163,7 @@ impl ModelProvider for ResponsesProvider {
                         }
                     }
                     Some("response.completed") => {
+                        usage = crate::streaming::usage(&event["response"]);
                         completed = Some(completed_message(&event["response"])?);
                     }
                     Some("response.failed" | "response.incomplete" | "error") => {
@@ -180,6 +182,7 @@ impl ModelProvider for ResponsesProvider {
                 )
             })?,
             streamed: true,
+            usage,
         })
     }
 }
@@ -255,7 +258,7 @@ mod tests {
             let text = format!(
                 "data: {}\n\ndata: {}\n\n",
                 json!({"type":"response.output_text.delta","delta":"hello"}),
-                json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":123,"output_tokens":45},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
             );
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
         });
@@ -280,6 +283,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&*output.lock().unwrap(), "hello");
+        assert_eq!(
+            result.usage,
+            Some(domain::ModelUsage {
+                input_tokens: 123,
+                output_tokens: 45
+            })
+        );
         assert!(
             matches!(&result.output.content[1], ContentBlock::ToolCall { call } if call.id == "call")
         );

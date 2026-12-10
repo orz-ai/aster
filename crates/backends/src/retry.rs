@@ -344,6 +344,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_stream_captures_usage_without_changing_output() {
+        use crate::OpenAiProvider;
+        use domain::{ModelProvider, ModelRequest, ModelUsage};
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let (url, count, task) = server(
+            vec![response(
+                "200 OK",
+                "Content-Type: text/event-stream\r\n",
+                body,
+            )],
+            Duration::ZERO,
+        )
+        .await;
+        let provider = OpenAiProvider::new("test".into(), url, None).unwrap();
+        let result = provider
+            .complete(
+                ModelRequest {
+                    messages: vec![],
+                    tools: vec![],
+                },
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.usage,
+            Some(ModelUsage {
+                input_tokens: 123,
+                output_tokens: 7
+            })
+        );
+        assert_eq!(result.output.text(), "hello");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn partial_stream_is_not_replayed() {
         use crate::OpenAiProvider;
         use domain::{ModelProvider, ModelRequest};
