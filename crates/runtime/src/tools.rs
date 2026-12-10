@@ -1,7 +1,8 @@
+use crate::FileAccess;
 use anyhow::{bail, Context, Result};
 use domain::ToolDefinition;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 pub(crate) fn shell_description() -> &'static str {
@@ -54,45 +55,47 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string argument: {key}"))
 }
 
-fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
+pub async fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
+    let access = FileAccess::new(cwd, &[], &[])?;
+    execute_with_access(&access, cwd, name, args).await
+}
+
+pub(crate) fn check_file_access(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<()> {
+    match name {
+        "read" => access.check(cwd, string(args, "path")?, true, false),
+        "write" => access.check(cwd, string(args, "path")?, false, true),
+        "edit" => access.check(cwd, string(args, "path")?, true, true),
+        _ => Ok(()),
     }
 }
 
-pub async fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
+pub(crate) async fn execute_with_access(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<String> {
     match name {
-        "read" => {
-            let path = resolve(cwd, string(args, "path")?);
-            let data = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            if data.len() > 100_000 {
-                bail!("file exceeds 100 KB; use a shell command to read a smaller part");
-            }
-            Ok(data)
-        }
+        "read" => access.read(cwd, string(args, "path")?),
         "write" => {
-            let path = resolve(cwd, string(args, "path")?);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, string(args, "content")?)
-                .with_context(|| format!("write {}", path.display()))?;
-            Ok(format!("Wrote {}", path.display()))
+            let path = string(args, "path")?;
+            access.write(cwd, path, string(args, "content")?)?;
+            Ok(format!("Wrote {path}"))
         }
         "edit" => {
-            let path = resolve(cwd, string(args, "path")?);
-            let before = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            let old = string(args, "old_text")?;
-            if old.is_empty() || before.matches(old).count() != 1 {
-                bail!("old_text must be nonempty and match exactly once");
-            }
-            std::fs::write(&path, before.replacen(old, string(args, "new_text")?, 1))?;
-            Ok(format!("Updated {}", path.display()))
+            let path = string(args, "path")?;
+            access.edit(
+                cwd,
+                path,
+                string(args, "old_text")?,
+                string(args, "new_text")?,
+            )?;
+            Ok(format!("Updated {path}"))
         }
         "bash" => {
             let command = string(args, "command")?;

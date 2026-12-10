@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub mod agent;
 pub mod coding_runner;
+pub mod file_access;
 pub mod tools;
 
 pub use agent::{
@@ -18,6 +19,7 @@ pub use agent::{
     CodingAgent,
 };
 pub use coding_runner::CodingAgentRunner;
+pub use file_access::FileAccess;
 
 pub struct Runner {
     agent: Arc<dyn AgentRunner>,

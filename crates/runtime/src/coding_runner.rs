@@ -8,7 +8,7 @@ use domain::{
 use serde_json::{json, Value};
 use storage::session::Session;
 
-use crate::{ApprovalPolicy, CodingAgent};
+use crate::{ApprovalPolicy, CodingAgent, FileAccess};
 
 /// Runs each evaluation in a fresh in-memory conversation. The caller chooses
 /// the working directory and enabled tools, including any filesystem isolation.
@@ -17,6 +17,7 @@ pub struct CodingAgentRunner {
     cwd: PathBuf,
     selected_tools: Vec<String>,
     approval_policy: ApprovalPolicy,
+    file_access: Option<FileAccess>,
 }
 
 impl CodingAgentRunner {
@@ -30,11 +31,16 @@ impl CodingAgentRunner {
             cwd,
             selected_tools,
             approval_policy: ApprovalPolicy::Ask,
+            file_access: None,
         }
     }
 
     pub fn with_approval_policy(mut self, policy: ApprovalPolicy) -> Self {
         self.approval_policy = policy;
+        self
+    }
+    pub fn with_file_access(mut self, access: FileAccess) -> Self {
+        self.file_access = Some(access);
         self
     }
 
@@ -59,6 +65,9 @@ impl CodingAgentRunner {
         );
         agent.set_event_handler(on_event);
         agent.set_approval_policy(self.approval_policy);
+        if let Some(access) = &self.file_access {
+            agent.set_file_access(access.clone());
+        }
         agent
             .turn(&prompt)
             .await

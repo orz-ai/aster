@@ -48,6 +48,12 @@ struct Cli {
     /// Approval policy for write, edit, and shell tools. In non-interactive mode, ask denies them.
     #[arg(long, global = true, default_value = "ask", value_parser = ["ask", "allow", "deny"])]
     approval: String,
+    /// Set allowed file-tool read directories (repeatable; default: working directory).
+    #[arg(long, global = true, value_name = "DIR")]
+    read_dir: Vec<PathBuf>,
+    /// Set allowed file-tool write directories (repeatable; default: working directory).
+    #[arg(long, global = true, value_name = "DIR")]
+    write_dir: Vec<PathBuf>,
     /// Enable only the listed tools: read, write, edit, bash.
     #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
     tools: Option<Vec<String>>,
@@ -108,8 +114,11 @@ fn main() -> Result<()> {
                 Arc::new(OpenAiProvider::from_env(cli.model)?)
             };
             let selected_tools = select_tools(cli.tools, cli.no_tools)?;
-            let agent = CodingAgentRunner::new(provider, std::env::current_dir()?, selected_tools)
-                .with_approval_policy(approval_policy(&cli.approval));
+            let cwd = std::env::current_dir()?;
+            let access = runtime::FileAccess::new(&cwd, &cli.read_dir, &cli.write_dir)?;
+            let agent = CodingAgentRunner::new(provider, cwd, selected_tools)
+                .with_approval_policy(approval_policy(&cli.approval))
+                .with_file_access(access);
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),
@@ -150,6 +159,7 @@ fn main() -> Result<()> {
 
 fn run_agent(cli: Cli) -> Result<()> {
     let cwd = std::env::current_dir()?;
+    let access = runtime::FileAccess::new(&cwd, &cli.read_dir, &cli.write_dir)?;
     let dir = cli
         .session_dir
         .unwrap_or_else(|| cwd.join(".aster").join("sessions"));
@@ -203,6 +213,7 @@ fn run_agent(cli: Cli) -> Result<()> {
         selected_tools,
     )?;
     agent.set_approval_policy(approval_policy(&cli.approval));
+    agent.set_file_access(access);
     if one_shot {
         runtime.block_on(async {
             let mut agent = agent;

@@ -1789,8 +1789,13 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).split(inner);
+        let warning = if approval.request.tool == "bash" {
+            "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。"
+        } else {
+            ""
+        };
         let details = format!(
-            "工具: {}\n工作目录: {}\n参数:\n{}",
+            "工具: {}\n工作目录: {}{warning}\n参数:\n{}",
             approval.request.tool,
             approval.request.cwd.display(),
             serde_json::to_string_pretty(&approval.request.arguments).unwrap_or_default()
@@ -2056,6 +2061,26 @@ mod tests {
             response.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
+        let (reply, _response) = tokio::sync::oneshot::channel();
+        app.receive(UiEvent::Approval(
+            runtime::ApprovalRequest {
+                cwd: PathBuf::from("/project"),
+                tool: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+            reply,
+        ));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shell_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(shell_screen.contains("bash"));
+        assert!(shell_screen.contains('警'));
+        app.approval = None;
         for (width, height) in [(30, 12), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|f| draw(f, &mut app)).unwrap();

@@ -92,6 +92,128 @@ fn noninteractive_approval_is_denied_unless_explicitly_allowed() {
 }
 
 #[test]
+fn file_directory_policy_applies_to_print_and_ask() {
+    for (ask, grant) in [(false, false), (false, true), (true, false), (true, true)] {
+        let base = std::env::temp_dir().join(format!("aster-cli-scope-{}", uuid::Uuid::new_v4()));
+        let work = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let output_path = outside.join("output.txt");
+        let args = json!({"path":output_path,"content":"ok"}).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            request(&mut stream);
+            reply(
+                &mut stream,
+                json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write","arguments":args}}]}}]}),
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let followup = request(&mut stream);
+            let result = followup["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                result["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outside allowed write directories"),
+                !grant
+            );
+            reply(
+                &mut stream,
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            );
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aster"));
+        command
+            .current_dir(&work)
+            .env("ASTER_HOME", base.join("config"))
+            .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+            .env("OPENAI_API_KEY", "test")
+            .env("OPENAI_MODEL", "test")
+            .args(["--approval", "allow"]);
+        if grant {
+            command.arg("--write-dir").arg(&outside);
+        }
+        if ask {
+            command.args(["ask", "test"]);
+        } else {
+            command.args(["--print", "--no-session", "test"]);
+        }
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(outside.join("output.txt").exists(), grant);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[test]
+fn explicit_read_directory_controls_model_file_reads() {
+    for grant in [false, true] {
+        let base =
+            std::env::temp_dir().join(format!("aster-cli-read-scope-{}", uuid::Uuid::new_v4()));
+        let work = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let path = outside.join("note.txt");
+        std::fs::write(&path, "sample outside text").unwrap();
+        let args = json!({"path":path}).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            request(&mut stream);
+            reply(
+                &mut stream,
+                json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":args}}]}}]}),
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let followup = request(&mut stream);
+            let result = followup["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                result["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sample outside text"),
+                grant
+            );
+            reply(
+                &mut stream,
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            );
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aster"));
+        command
+            .current_dir(&work)
+            .env("ASTER_HOME", base.join("config"))
+            .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+            .env("OPENAI_API_KEY", "test")
+            .env("OPENAI_MODEL", "test");
+        if grant {
+            command.arg("--read-dir").arg(&outside);
+        }
+        let output = command
+            .args(["--print", "--no-session", "test"])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[test]
 fn default_provider_persists_and_resumed_session_keeps_its_provider() {
     let dir = std::env::temp_dir().join(format!("aster-providers-{}", uuid::Uuid::new_v4()));
     let home = dir.join("config");

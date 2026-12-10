@@ -70,6 +70,16 @@ The agent's tools operate with the current user's permissions. By default, the i
 
 Use `--approval deny` to reject these operations or `--approval allow` to run them without asking. In non-interactive mode, the default `ask` policy denies operations that require approval; use `--approval allow` only when unattended execution is intended. These policies are not a sandbox: approved commands run with the current user's permissions. Limit tools with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
+### File-tool directory access
+
+The built-in `read`, `write`, and `edit` tools default to the directory where Aster was started. Set read and write roots independently with repeatable `--read-dir` and `--write-dir` options. Specifying a list replaces the default for that access type; use `.` explicitly if the starting directory should remain accessible:
+
+```sh
+cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./src
+```
+
+Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools and project instructions read by the agent; they do not constrain explicitly supplied `@path` input, session storage, or approved shell commands. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
+
 In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Press Esc while a response is running to stop it and continue the conversation; already executed tool effects remain, and detached or child processes may continue running. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
 | Command | Purpose |

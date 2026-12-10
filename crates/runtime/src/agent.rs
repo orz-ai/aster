@@ -13,6 +13,7 @@ use serde_json::Value;
 use storage::session::Session;
 
 use crate::tools;
+use crate::FileAccess;
 
 pub use domain::AgentEventHandler;
 
@@ -52,6 +53,7 @@ pub struct CodingAgent {
     approval_policy: ApprovalPolicy,
     approval_handler: Option<ApprovalHandler>,
     approved_operations: HashSet<(String, String)>,
+    file_access: Result<FileAccess, String>,
 }
 
 impl CodingAgent {
@@ -62,6 +64,8 @@ impl CodingAgent {
         session_path: Option<PathBuf>,
         selected_tools: Vec<String>,
     ) -> Self {
+        let file_access =
+            FileAccess::new(&session.cwd, &[], &[]).map_err(|error| format!("{error:#}"));
         Self {
             provider,
             session,
@@ -72,6 +76,7 @@ impl CodingAgent {
             approval_policy: ApprovalPolicy::Ask,
             approval_handler: None,
             approved_operations: HashSet::new(),
+            file_access,
         }
     }
 
@@ -84,6 +89,10 @@ impl CodingAgent {
     }
     pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
         self.approval_handler = Some(handler);
+    }
+    pub fn set_file_access(&mut self, access: FileAccess) {
+        self.file_access = Ok(access);
+        self.approved_operations.clear();
     }
     pub fn set_provider(
         &mut self,
@@ -246,7 +255,7 @@ impl CodingAgent {
                 return Ok(false);
             }
             let mut messages = vec![Message::System {
-                text: system_prompt(&self.session.cwd),
+                text: system_prompt(&self.session.cwd, self.file_access.as_ref().ok()),
             }];
             messages.extend(self.session.messages.iter().cloned());
             let definitions = tools::definitions()
@@ -309,54 +318,69 @@ impl CodingAgent {
                 });
                 let result = match serde_json::from_str::<Value>(raw) {
                     Ok(args) if self.selected_tools.iter().any(|tool| tool == name) => {
-                        let needs_approval = matches!(name.as_str(), "write" | "edit" | "bash");
-                        let key = (name.clone(), serde_json::to_string(&args)?);
-                        let approved = if !needs_approval || self.approved_operations.contains(&key)
-                        {
-                            true
+                        let access = self.file_access.as_ref().map_err(|error| {
+                            anyhow::anyhow!("file access configuration unavailable: {error}")
+                        });
+                        let check = match &access {
+                            Ok(access) => {
+                                tools::check_file_access(access, &self.session.cwd, name, &args)
+                            }
+                            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                        };
+                        if let Err(error) = check {
+                            Err(anyhow::anyhow!("file access denied: {error:#}"))
                         } else {
-                            match self.approval_policy {
-                                ApprovalPolicy::Allow => true,
-                                ApprovalPolicy::Deny => false,
-                                ApprovalPolicy::Ask => {
-                                    if let Some(handler) = self.approval_handler.clone() {
-                                        let request = ApprovalRequest {
-                                            cwd: self.session.cwd.clone(),
-                                            tool: name.clone(),
-                                            arguments: args.clone(),
-                                        };
-                                        let decision = tokio::select! {
-                                            biased;
-                                            _ = wait_for_cancel(cancel) => {
-                                                self.interrupt_pending(&calls, index, false)?;
-                                                return Ok(false);
+                            let access = access.unwrap().clone();
+                            let needs_approval = matches!(name.as_str(), "write" | "edit" | "bash");
+                            let key = (name.clone(), serde_json::to_string(&args)?);
+                            let approved = if !needs_approval
+                                || self.approved_operations.contains(&key)
+                            {
+                                true
+                            } else {
+                                match self.approval_policy {
+                                    ApprovalPolicy::Allow => true,
+                                    ApprovalPolicy::Deny => false,
+                                    ApprovalPolicy::Ask => {
+                                        if let Some(handler) = self.approval_handler.clone() {
+                                            let request = ApprovalRequest {
+                                                cwd: self.session.cwd.clone(),
+                                                tool: name.clone(),
+                                                arguments: args.clone(),
+                                            };
+                                            let decision = tokio::select! {
+                                                biased;
+                                                _ = wait_for_cancel(cancel) => {
+                                                    self.interrupt_pending(&calls, index, false)?;
+                                                    return Ok(false);
+                                                }
+                                                decision = handler(request) => decision,
+                                            };
+                                            match decision {
+                                                ApprovalDecision::AllowOnce => true,
+                                                ApprovalDecision::AllowSession => {
+                                                    self.approved_operations.insert(key);
+                                                    true
+                                                }
+                                                ApprovalDecision::Deny => false,
                                             }
-                                            decision = handler(request) => decision,
-                                        };
-                                        match decision {
-                                            ApprovalDecision::AllowOnce => true,
-                                            ApprovalDecision::AllowSession => {
-                                                self.approved_operations.insert(key);
-                                                true
-                                            }
-                                            ApprovalDecision::Deny => false,
+                                        } else {
+                                            false
                                         }
-                                    } else {
-                                        false
                                     }
                                 }
-                            }
-                        };
-                        if !approved {
-                            Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
-                        } else {
-                            tokio::select! {
-                                biased;
-                                _ = wait_for_cancel(cancel) => {
-                                    self.interrupt_pending(&calls, index, true)?;
-                                    return Ok(false);
+                            };
+                            if !approved {
+                                Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_cancel(cancel) => {
+                                        self.interrupt_pending(&calls, index, true)?;
+                                        return Ok(false);
+                                    }
+                                    result = tools::execute_with_access(&access, &self.session.cwd, name, &args) => result,
                                 }
-                                result = tools::execute(&self.session.cwd, name, &args) => result,
                             }
                         }
                     }
@@ -395,9 +419,9 @@ async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-fn system_prompt(cwd: &Path) -> String {
-    let mut prompt = format!("You are aster, a coding assistant working in {}. The current execution environment is {} ({}). The bash tool executes commands using {}; write commands for that shell and environment. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results.", cwd.display(), std::env::consts::OS, std::env::consts::ARCH, tools::shell_description());
-    if let Ok(instructions) = std::fs::read_to_string(cwd.join("AGENTS.md")) {
+fn system_prompt(cwd: &Path, file_access: Option<&FileAccess>) -> String {
+    let mut prompt = format!("You are aster, a coding assistant working in {}. The current execution environment is {} ({}). The bash tool executes commands using {}; write commands for that shell and environment. File tools are restricted to configured directories; do not use shell commands to bypass these restrictions. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results.", cwd.display(), std::env::consts::OS, std::env::consts::ARCH, tools::shell_description());
+    if let Some(instructions) = file_access.and_then(|access| access.read(cwd, "AGENTS.md").ok()) {
         prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
         prompt.push_str(&instructions);
     }
@@ -601,6 +625,68 @@ mod tests {
         assert!(!results[3].is_error);
         assert_eq!(results[3].output, "original");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outside_file_is_denied_before_approval_even_in_allow_mode() {
+        let base = std::env::temp_dir().join(format!("aster-scope-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = base.join("outside.txt");
+        let call = approval_call(
+            1,
+            "write",
+            serde_json::json!({"path":outside, "content":"bad"}),
+        );
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(vec![call].into()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        agent.set_approval_policy(ApprovalPolicy::Allow);
+        agent.set_approval_handler(Arc::new(|_| {
+            panic!("out-of-scope operation must not prompt")
+        }));
+        agent.turn("test").await.unwrap();
+        assert!(!outside.exists());
+        assert!(agent.session.messages.iter().any(|message| matches!(message,
+            Message::ToolResult { result } if result.is_error && result.output.contains("outside allowed write directories"))));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restored_session_cannot_expand_file_roots_or_read_external_instructions() {
+        let base =
+            std::env::temp_dir().join(format!("aster-restored-scope-{}", uuid::Uuid::new_v4()));
+        let work = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "private").unwrap();
+        std::fs::write(outside.join("AGENTS.md"), "external instruction").unwrap();
+        let call = approval_call(1, "read", serde_json::json!({"path":"secret"}));
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(vec![call].into()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(outside.clone()),
+            None,
+            None,
+            vec!["read".into()],
+        );
+        agent.set_file_access(FileAccess::new(&work, &[], &[]).unwrap());
+        assert!(!system_prompt(&outside, agent.file_access.as_ref().ok())
+            .contains("external instruction"));
+        agent.turn("test").await.unwrap();
+        assert!(agent.session.messages.iter().any(|message| matches!(message,
+            Message::ToolResult { result } if result.is_error && result.output.contains("outside allowed read directories"))));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
