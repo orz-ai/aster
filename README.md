@@ -68,7 +68,7 @@ cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 
 The agent's tools operate with the current user's permissions and can modify files or execute commands. Limit them with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
-In the terminal interface, Enter sends a message; Alt+Enter or Shift+Enter inserts a newline where supported. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
+In the terminal interface, Enter sends a message; Ctrl+J inserts a newline. Alt+Enter or Shift+Enter also inserts a newline when the terminal reports the modifier. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
 | Command | Purpose |
 | --- | --- |

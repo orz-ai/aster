@@ -9,7 +9,8 @@ use anyhow::Result;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -702,6 +703,7 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
 
 struct Screen {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    keyboard_enhanced: bool,
 }
 impl Screen {
     fn open() -> Result<Self> {
@@ -723,7 +725,21 @@ impl Screen {
             return Err(error.into());
         }
         match Terminal::new(CrosstermBackend::new(stdout)) {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(mut terminal) => {
+                let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
+                    .unwrap_or(false)
+                    && execute!(
+                        terminal.backend_mut(),
+                        PushKeyboardEnhancementFlags(
+                            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        )
+                    )
+                    .is_ok();
+                Ok(Self {
+                    terminal,
+                    keyboard_enhanced,
+                })
+            }
             Err(error) => {
                 let _ = execute!(
                     io::stdout(),
@@ -739,6 +755,9 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.keyboard_enhanced {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
@@ -1078,11 +1097,7 @@ pub fn interactive(
                         app.cursor = 0;
                         app.reset_slash_selection();
                     }
-                    KeyCode::Enter
-                        if key
-                            .modifiers
-                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-                    {
+                    _ if is_newline_key(key) => {
                         app.input.insert(app.cursor, '\n');
                         app.cursor += 1;
                         app.reset_slash_selection();
@@ -1148,6 +1163,14 @@ pub fn interactive(
         }
     }
     Ok(())
+}
+
+fn is_newline_key(key: KeyEvent) -> bool {
+    (key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+        || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
 }
 
 fn handle_mouse(app: &mut App, kind: MouseEventKind) {
@@ -1385,7 +1408,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
-                "  Enter 发送  ·  Alt+Enter 换行  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
+                "  Enter 发送  ·  Ctrl+J / Alt+Enter 换行  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
                 Style::default().fg(muted),
             ),
         ])),
@@ -1648,6 +1671,25 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn recognizes_multiline_keys_without_changing_plain_enter() {
+        for key in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            assert!(is_newline_key(key));
+        }
+        assert!(!is_newline_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(!is_newline_key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE
+        )));
+    }
 
     #[test]
     fn provider_form_masks_api_key() {
