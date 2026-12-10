@@ -1408,7 +1408,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
-                "  Enter 发送  ·  Ctrl+J / Alt+Enter 换行  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
+                "  Enter 发送  ·  Shift+Enter 换行  ·  Ctrl+J 备用  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
                 Style::default().fg(muted),
             ),
         ])),

@@ -68,7 +68,7 @@ cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
 
 Agent 工具以当前用户的权限运行，可以修改文件和执行命令。使用 `--tools read,bash` 限制允许的工具，或使用 `--no-tools` 禁用工具。在提示词中使用 `@path` 可引入 UTF-8 文件。
 
-终端界面中，Enter 发送消息，Ctrl+J 换行；终端能报告修饰键时，也可使用 Alt+Enter 或 Shift+Enter 换行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
+终端界面中，Enter 发送消息，Shift+Enter 换行；如果终端无法区分 Shift+Enter，可以使用 Ctrl+J 换行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
 
 | 命令 | 用途 |
 | --- | --- |
