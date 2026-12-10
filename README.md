@@ -95,10 +95,13 @@ but the model list could not be fetched, restore network access and run
 `/refresh-models`, then `/models`.
 
 Provider configuration is saved to `~/.aster/providers.json` (override the
-directory with `ASTER_HOME`); on Windows API keys and ChatGPT credentials are
-stored separately in Windows Credential Manager. ChatGPT sign-in and key
-persistence are not yet supported on other
-platforms; environment variables remain available there. Session logs contain
+directory with `ASTER_HOME`). Credentials are stored separately in the system
+credential store where available. On Unix, if the system credential store is
+unavailable, credentials are stored as plaintext files in the `credentials`
+subdirectory, accessible only to the current user (directory mode 0700 and
+file mode 0600). Protect that directory and do not share or commit it.
+ChatGPT browser sign-in is currently supported on Windows. Environment variables
+remain available. Session logs contain
 provider IDs and model IDs, never API keys. Explicit `--model` overrides the
 model for the invocation; otherwise a restored session's selection takes
 precedence, followed by the configured default, then the `OPENAI_*` environment
