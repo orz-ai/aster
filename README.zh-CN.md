@@ -1,0 +1,106 @@
+# Aster
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+Aster 是一个用于构建本地 AI 编程助手的 Rust 工作区，包含终端界面、Agent 运行时、OpenAI 兼容模型供应商和持久化会话。
+
+> Aster 仍在开发中。终端工作流已实现；GPUI 桌面应用目前仅为空白骨架。
+
+## 功能
+
+- 交互式终端界面，支持流式响应、Markdown 渲染和会话管理。
+- 支持兼容 OpenAI Chat Completions 的供应商和模型配置，Windows 上可选择通过 ChatGPT 登录。
+- 提供文件与命令行工具（`read`、`write`、`edit`、`bash`），可按次指定允许使用的工具。
+- 支持单次提问和 JSON 输出，内置 smoke 测试用例。
+- 使用 JSONL 保存对话，并提供 Agent 执行和评估运行时。
+
+## 快速开始
+
+### 环境要求
+
+安装 [Rust 工具链](https://rustup.rs/)和 Git。仓库使用 stable Rust 工具链。默认启用桌面功能并引入 GPUI 依赖；仅构建终端版本时可以使用 `--no-default-features`。
+
+```sh
+git clone https://github.com/orz-ai/aster.git
+cd aster
+cargo build --locked -p cli
+cargo run --locked -p cli -- --help
+```
+
+仅构建终端版本：
+
+```sh
+cargo build --locked -p cli --no-default-features
+```
+
+### 配置供应商
+
+在交互式终端中启动 Aster：
+
+```sh
+cargo run --locked -p cli --
+```
+
+使用 `/connect` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 选择模型。在模型选择界面按 `Shift+D`，可将所选模型设为新会话的默认模型。`/connect NAME` 可以编辑已有供应商。Windows 用户也可以在 `/connect` 中选择 **Continue with ChatGPT**。
+
+也可以在项目目录创建 Git 已忽略的 `.env` 文件：
+
+```dotenv
+OPENAI_API_KEY=your-api-key
+OPENAI_MODEL=your-model-id
+OPENAI_BASE_URL=https://api.openai.com/v1
+```
+
+`OPENAI_BASE_URL` 可省略，默认使用 OpenAI API。没有选择已保存供应商时，程序使用环境变量配置。显式指定的 `--model` 覆盖本次调用的模型；否则，恢复会话时的模型选择优先于已保存的默认模型和环境变量。
+
+供应商配置保存在 `~/.aster/providers.json`，可通过 `ASTER_HOME` 更改目录。凭据与供应商配置分开保存，优先使用系统凭据库。在 Unix 上，如果系统凭据库不可用，凭据会以**明文**保存在 `credentials` 子目录中，目录权限为 `0700`，文件权限为 `0600`。请保护该目录，不要提交或分享。会话日志记录供应商和模型 ID，不记录 API Key。
+
+## 使用方法
+
+单次提问、通过标准输入传入差异，或使用 JSON 输出：
+
+```sh
+cargo run --locked -p cli -- --print "解释这个仓库"
+git diff | cargo run --locked -p cli -- --print "审查这些更改"
+cargo run --locked -p cli -- --mode json "检查这个仓库"
+cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
+```
+
+Agent 工具以当前用户的权限运行，可以修改文件和执行命令。使用 `--tools read,bash` 限制允许的工具，或使用 `--no-tools` 禁用工具。在提示词中使用 `@path` 可引入 UTF-8 文件。
+
+终端界面中，Enter 发送消息；支持时可用 Alt+Enter 或 Shift+Enter 换行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/connect` | 添加或编辑供应商，或在 Windows 上登录 ChatGPT。 |
+| `/providers` | 列出供应商；`/providers delete NAME` 删除指定供应商。 |
+| `/models` | 选择模型；按 Shift+D 设置默认模型。 |
+| `/settings` | 查看当前模型和默认模型。 |
+| `/sessions` 或 `/resume` | 搜索并切换会话。 |
+| `/session`、`/new`、`/help`、`/exit` | 查看当前会话、新建会话、显示帮助或退出。 |
+| `/refresh-models` | 为已授权的 ChatGPT 账号重新获取模型列表。 |
+
+会话保存在当前目录的 `.aster/sessions` 下。使用 `--continue` 恢复最近的会话，使用 `--session path/to/session.jsonl` 打开指定会话，或使用 `--no-session` 创建内存会话。旧版 JSON 和版本 1 JSONL 会话可以读取和继续；新版本写入的类型化记录不能由旧版 Aster 读取。
+
+供应商表单中，Ctrl+A 清空当前字段；选中 API Key 字段时，Ctrl+K 可移除已保存的密钥。
+
+## 开发
+
+```sh
+cargo test --locked --workspace
+cargo run --locked -p cli -- run    # 内置 smoke 测试
+cargo run --locked -p cli -- ui     # 桌面应用骨架
+```
+
+工作区包含六个 crate：
+
+| Crate | 职责 |
+| --- | --- |
+| `domain` | 领域模型和扩展 trait。 |
+| `runtime` | Agent 和工具执行、超时、事件与评估。 |
+| `backends` | 模型供应商和模拟 Agent。 |
+| `storage` | JSONL 运行结果和会话存储。 |
+| `ui` | GPUI 桌面应用骨架。 |
+| `cli` | 终端界面和命令行入口。 |
+
+交互模式和 `ask` 都使用编码 Agent；`ask` 使用全新的内存会话。内存会话不会隔离对文件系统的操作。评估用例提供 `expected` 时会比较输出；未提供时，执行成功即视为通过。取消、重试、批量调度和 SQLite 尚未实现。

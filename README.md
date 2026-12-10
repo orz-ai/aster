@@ -1,45 +1,49 @@
-# aster
+# Aster
 
-Rust workspace for a local LLM/Agent harness.
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## Crates
+Aster is a Rust workspace for a local AI coding assistant. It combines a terminal interface, an agent runtime, OpenAI-compatible model providers, and persistent conversation sessions.
 
-- `domain`: domain models and extension traits. It has no UI or runtime dependency.
-- `runtime`: agent/tool execution, run timeouts, events, and evaluation.
-- `backends`: model providers and the mock agent.
-- `storage`: JSONL run results and conversation sessions.
-- `ui`: GPUI desktop application scaffold.
-- `cli`: command-line entry point for local runs and CI.
+> Aster is under development. The terminal workflow is implemented; the GPUI desktop application is currently an empty scaffold.
 
-The interactive path is `cli → runtime → domain::ModelProvider`, with the
-OpenAI-compatible implementation in `backends` and session files handled by
-`storage`. Both the interactive CLI and `ask` use `CodingAgent`; `ask` runs it
-through `CodingAgentRunner` and `Runner` with a fresh in-memory session. It
-enables the same tools as interactive mode by default; use `--no-tools` to
-disable them. Evaluation callers choose the working directory and allowed tools;
-an in-memory conversation does not isolate filesystem effects. The runtime
-runner compares output with a case's `expected` value when present; a case
-without an expected value passes if execution succeeds. Cancellation, retry,
-batch scheduling, and SQLite remain future work.
+## Features
 
-## Quick start
+- Interactive terminal interface with streamed responses, Markdown rendering, and session management.
+- OpenAI Chat Completions-compatible providers, configurable models, and an optional Windows ChatGPT sign-in flow.
+- File and shell tools (`read`, `write`, `edit`, and `bash`), with per-invocation tool selection.
+- One-shot and JSON output modes for scripts, plus a built-in smoke case.
+- JSONL conversation storage and a runtime for agent execution and evaluation.
 
-```powershell
-cargo run -p cli -- --help
-cargo run -p cli -- ui
-cargo test --workspace
+## Getting started
+
+### Prerequisites
+
+Install the [Rust toolchain](https://rustup.rs/) and Git. The repository selects the stable Rust toolchain. Desktop support is enabled by default and brings in GPUI dependencies; use `--no-default-features` for the terminal-only build.
+
+```sh
+git clone https://github.com/orz-ai/aster.git
+cd aster
+cargo build --locked -p cli
+cargo run --locked -p cli -- --help
 ```
 
-To build the terminal CLI without the desktop UI dependencies:
+For a terminal-only build:
 
-```powershell
-cargo build -p cli --no-default-features
+```sh
+cargo build --locked -p cli --no-default-features
 ```
 
-## OpenAI-compatible backend
+### Configure a provider
 
-Create a local `.env` file (it is Git-ignored) with `OPENAI_API_KEY` and
-`OPENAI_MODEL`; optionally set `OPENAI_BASE_URL` for a compatible provider:
+Start Aster in an interactive terminal:
+
+```sh
+cargo run --locked -p cli --
+```
+
+Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to select a model. Press `Shift+D` in the model picker to make the selected model the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
+
+Alternatively, create a Git-ignored `.env` file in the project directory:
 
 ```dotenv
 OPENAI_API_KEY=your-api-key
@@ -47,75 +51,56 @@ OPENAI_MODEL=your-model-id
 OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
-Start an interactive coding session in the project directory:
+`OPENAI_BASE_URL` is optional and defaults to the OpenAI API. Environment variables provide the fallback when no saved provider is selected. An explicit `--model` overrides the model for that invocation; otherwise a resumed session's selection takes precedence over the saved default and environment variables.
 
-```powershell
-cargo run -p cli --
+Provider settings are stored in `~/.aster/providers.json`; set `ASTER_HOME` to use another directory. Credentials are stored separately in the system credential store when available. On Unix, if that store is unavailable, credentials are saved as **plaintext** files in the `credentials` subdirectory, with directory permissions `0700` and file permissions `0600`. Keep this directory private and do not commit or share it. Session logs record provider and model IDs, not API keys.
+
+## Usage
+
+Send a single prompt, read a diff from standard input, or request JSON output:
+
+```sh
+cargo run --locked -p cli -- --print "Explain this repository"
+git diff | cargo run --locked -p cli -- --print "Review this change"
+cargo run --locked -p cli -- --mode json "Inspect this repository"
+cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 ```
 
-In a terminal this opens the interactive interface. Enter sends a message,
-Alt+Enter (or Shift+Enter where supported) inserts a newline; the mouse wheel
-or PageUp/PageDown scrolls the conversation, and Ctrl+C exits. `/help` shows
-available commands.
-The model response and tool activity appear as they arrive. The interface can
-open before credentials are configured; sending requires the environment above.
+The agent's tools operate with the current user's permissions and can modify files or execute commands. Limit them with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
-Or run one prompt and exit:
+In the terminal interface, Enter sends a message; Alt+Enter or Shift+Enter inserts a newline where supported. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
-```powershell
-cargo run -p cli -- --print "Explain this repository"
-git diff | cargo run -p cli -- --print "Review this change"
-cargo run -p cli -- --mode json "Inspect this repository"
+| Command | Purpose |
+| --- | --- |
+| `/connect` | Add or edit a provider, or sign in with ChatGPT on Windows. |
+| `/providers` | List providers; `/providers delete NAME` removes one. |
+| `/models` | Select a model; Shift+D sets the default. |
+| `/settings` | Show the active and default models. |
+| `/sessions` or `/resume` | Search and switch sessions. |
+| `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
+| `/refresh-models` | Retry fetching models for an authorized ChatGPT account. |
+
+Sessions are saved under `.aster/sessions` in the current directory. Use `--continue` to resume the latest session, `--session path/to/session.jsonl` to open a specific session, or `--no-session` for an in-memory session. Older JSON and version 1 JSONL sessions can be read and continued; new typed records are not readable by older Aster versions.
+
+In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
+
+## Development
+
+```sh
+cargo test --locked --workspace
+cargo run --locked -p cli -- run    # Built-in smoke case
+cargo run --locked -p cli -- ui     # Desktop scaffold
 ```
 
-The default tools are `read`, `write`, `edit`, and `bash` (PowerShell on
-Windows). The assistant can modify files and run commands with the current
-user's permissions. Select a subset with `--tools read,bash` or disable tools
-with `--no-tools`. Use `@path` in a prompt to include a UTF-8 file.
+The workspace is organized into six crates:
 
-Sessions are stored under `.aster/sessions` in the current directory. Use
-`--continue` to resume the latest session, `--session path/to/session.jsonl`
-to open a specific one, or `--no-session` for an in-memory session. Older JSON
-and version 1 JSONL sessions can be read and continued; new messages use typed
-records that older Aster versions cannot read. Interactive commands include
-`/sessions` (or `/resume`) to search and switch sessions,
-`/session` for current session information, `/new`, `/help`, and `/exit`.
-Type `/` to see available commands; Tab completes a matching command.
-The session picker accepts a search query, arrow keys, Enter, and Escape.
-Use `/connect` to choose **Custom** or **Continue with ChatGPT**. Custom adds
-an OpenAI Chat Completions-compatible provider. Continue with ChatGPT opens the
-browser for OpenAI authorization, fetches available models, and uses the
-Responses API. `/connect NAME` edits a custom provider or reauthorizes a saved
-ChatGPT account. `/providers` lists providers and `/providers delete
-NAME` removes one. `/models` selects the current session's model; Shift+D sets
-the selected model as the default for new sessions. `/settings` shows the active
-and default models. In the provider form, Ctrl+A clears a field and Ctrl+K in
-the API key field removes an existing credential. If the account was authorized
-but the model list could not be fetched, restore network access and run
-`/refresh-models`, then `/models`.
+| Crate | Responsibility |
+| --- | --- |
+| `domain` | Domain models and extension traits. |
+| `runtime` | Agent and tool execution, timeouts, events, and evaluation. |
+| `backends` | Model providers and the mock agent. |
+| `storage` | JSONL run results and conversation sessions. |
+| `ui` | GPUI desktop scaffold. |
+| `cli` | Terminal interface and command-line entry point. |
 
-Provider configuration is saved to `~/.aster/providers.json` (override the
-directory with `ASTER_HOME`). Credentials are stored separately in the system
-credential store where available. On Unix, if the system credential store is
-unavailable, credentials are stored as plaintext files in the `credentials`
-subdirectory, accessible only to the current user (directory mode 0700 and
-file mode 0600). Protect that directory and do not share or commit it.
-ChatGPT browser sign-in is currently supported on Windows. Environment variables
-remain available. Session logs contain
-provider IDs and model IDs, never API keys. Explicit `--model` overrides the
-model for the invocation; otherwise a restored session's selection takes
-precedence, followed by the configured default, then the `OPENAI_*` environment
-variables (including `.env`). Base URLs
-must support the OpenAI Chat Completions protocol.
-
-`--model` overrides
-`OPENAI_MODEL` for one invocation. Run `aster --help` for the complete list of
-currently implemented options.
-
-The existing one-shot backend command is also available:
-
-```powershell
-cargo run -p cli -- ask "Explain Rust ownership in one sentence."
-```
-
-
+Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Cancellation, retry, batch scheduling, and SQLite are not yet implemented.
