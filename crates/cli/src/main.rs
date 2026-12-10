@@ -61,6 +61,9 @@ struct Cli {
     /// Allow IP network access in restricted mode (default: disabled).
     #[arg(long, global = true, requires = "sandbox", value_parser = ["off", "on"])]
     sandbox_network: Option<String>,
+    /// Estimated model context window in tokens (set to match your model).
+    #[arg(long, global = true, default_value_t = 32768)]
+    context_window: usize,
     /// Enable only the listed tools: read, write, edit, bash.
     #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
     tools: Option<Vec<String>>,
@@ -89,6 +92,9 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    if cli.context_window < 1024 {
+        anyhow::bail!("--context-window must be at least 1024");
+    }
 
     let sandbox = shell_sandbox(&cli)?;
 
@@ -128,7 +134,8 @@ fn main() -> Result<()> {
             let agent = CodingAgentRunner::new(provider, cwd, selected_tools)
                 .with_approval_policy(approval_policy(&cli.approval))
                 .with_file_access(access)
-                .with_shell_sandbox(sandbox);
+                .with_shell_sandbox(sandbox)
+                .with_context_window(cli.context_window);
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),
@@ -226,6 +233,7 @@ fn run_agent(cli: Cli) -> Result<()> {
     agent.set_approval_policy(approval_policy(&cli.approval));
     agent.set_file_access(access);
     agent.set_shell_sandbox(sandbox);
+    agent.set_context_window(cli.context_window);
     if one_shot {
         runtime.block_on(async {
             let mut agent = agent;

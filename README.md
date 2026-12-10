@@ -98,6 +98,10 @@ Sessions are saved under `.aster/sessions` in the current directory. Use `--cont
 
 In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
 
+### Long conversations
+
+The status line shows an estimated context size, not provider-reported token usage. The default context window is 32,768 tokens; set the actual model limit with `--context-window 128000`. Near the configured limit, Aster asks the model to summarize older turns, preserves the first user message and recent complete turns, and keeps the full original session log. Summaries can omit details, so repeat critical constraints when needed. Summarization uses a model request and may incur cost. If it fails or the remaining context is still too large, Aster stops rather than silently discarding history. Estimates and limits vary by model; adjust the setting for your provider.
+
 ### Shell sandbox
 
 On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP networking is disabled by default; `--sandbox-network on` enables it. For example:

@@ -100,6 +100,10 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 供应商表单中，Ctrl+A 清空当前字段；选中 API Key 字段时，Ctrl+K 可移除已保存的密钥。
 
+### 长对话上下文
+
+状态栏显示的是上下文 token **估算值**，不是供应商返回的实际用量。默认上下文窗口为 32,768 token，可根据模型实际上限设置，例如 `--context-window 128000`。接近设定上限时，Aster 会让模型概括较早的对话，保留首条用户消息及最近的完整对话，同时保留完整原始会话记录。摘要可能遗漏细节，关键约束可在后续对话中重申。摘要会产生一次模型请求，可能产生费用；摘要失败或剩余内容仍过大时会停止请求，不会静默删除历史。不同模型的 token 计算方式和上限不同，请按供应商信息调整。
+
 ### 命令沙箱
 
 Linux 上安装 `bubblewrap` 后，可用 `--sandbox restricted` 为 `bash` 工具启用隔离；默认关闭 IP 网络，使用 `--sandbox-network on` 允许网络。例：

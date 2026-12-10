@@ -19,6 +19,7 @@ pub struct CodingAgentRunner {
     approval_policy: ApprovalPolicy,
     file_access: Option<FileAccess>,
     shell_sandbox: crate::ShellSandbox,
+    context_window: usize,
 }
 
 impl CodingAgentRunner {
@@ -34,6 +35,7 @@ impl CodingAgentRunner {
             approval_policy: ApprovalPolicy::Ask,
             file_access: None,
             shell_sandbox: crate::ShellSandbox::Off,
+            context_window: 32_768,
         }
     }
 
@@ -46,6 +48,10 @@ impl CodingAgentRunner {
         self
     }
 
+    pub fn with_context_window(mut self, tokens: usize) -> Self {
+        self.context_window = tokens;
+        self
+    }
     pub fn with_shell_sandbox(mut self, sandbox: crate::ShellSandbox) -> Self {
         self.shell_sandbox = sandbox;
         self
@@ -73,6 +79,7 @@ impl CodingAgentRunner {
         agent.set_event_handler(on_event);
         agent.set_approval_policy(self.approval_policy);
         agent.set_shell_sandbox(self.shell_sandbox);
+        agent.set_context_window(self.context_window);
         if let Some(access) = &self.file_access {
             agent.set_file_access(access.clone());
         }

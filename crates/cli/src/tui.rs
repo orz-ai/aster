@@ -28,6 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
+    ContextUsage(usize, usize, bool),
     ToolStart {
         name: String,
         arguments: String,
@@ -161,6 +162,7 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
+    context_usage: Option<(usize, usize, bool)>,
     approval: Option<ApprovalPrompt>,
 }
 
@@ -226,6 +228,7 @@ impl App {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         }
     }
@@ -398,6 +401,7 @@ impl App {
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.messages.clear();
+            self.context_usage = None;
             self.session_path = None;
             self.session_id = "（新会话，发送消息后创建）".into();
         } else if prompt == "/sessions" || prompt == "/resume" {
@@ -597,6 +601,7 @@ impl App {
                         self.session_id = session.id.to_string();
                         self.cwd = session.cwd.display().to_string();
                         self.session_path = Some(path);
+                        self.context_usage = None;
                         self.messages = session_messages(&session);
                         self.scroll = ScrollState::default();
                     }
@@ -653,6 +658,9 @@ impl App {
                 }
             }
             UiEvent::Notice(text) => self.notice(text),
+            UiEvent::ContextUsage(used, window, compacted) => {
+                self.context_usage = Some((used, window, compacted))
+            }
             UiEvent::Approval(request, reply) => {
                 self.approval = Some(ApprovalPrompt {
                     request,
@@ -1520,6 +1528,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(Line::from(vec![
+            Span::styled(
+                app.context_usage.map_or_else(
+                    || " 上下文: 待估算 ".into(),
+                    |(used, window, compacted)| {
+                        format!(
+                            " 上下文: 约 {used}/{window}{} ",
+                            if compacted { "（已压缩）" } else { "" }
+                        )
+                    },
+                ),
+                Style::default().fg(muted),
+            ),
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
                 "  Enter 发送  ·  Ctrl+J 换行  ·  滚轮滚动  ·  /help 帮助  ·  Ctrl+C 退出",
@@ -1949,6 +1969,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
@@ -2021,6 +2042,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         app.open_sessions().unwrap();
@@ -2058,6 +2080,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -2275,6 +2298,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         app.receive(UiEvent::Delta("你".into()));
@@ -2318,6 +2342,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
@@ -2357,6 +2382,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -2411,6 +2437,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
             approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();

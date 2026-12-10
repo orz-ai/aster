@@ -108,6 +108,9 @@ impl Agent {
     pub fn set_approval_policy(&mut self, policy: runtime::ApprovalPolicy) {
         self.inner.set_approval_policy(policy);
     }
+    pub fn set_context_window(&mut self, tokens: usize) {
+        self.inner.set_context_window(tokens);
+    }
     pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
         self.inner.set_shell_sandbox(sandbox);
     }
@@ -216,6 +219,15 @@ pub(crate) fn provider_for(
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
     Arc::new(move |event| match event {
+        AgentEvent::ContextUsage {
+            estimated_tokens,
+            window,
+            compacted,
+        } => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::ContextUsage(estimated_tokens, window, compacted));
+            }
+        }
         AgentEvent::TextDelta(text) => {
             if let Some(ui) = &ui {
                 let _ = ui.send(UiEvent::Delta(text));
