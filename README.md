@@ -70,6 +70,8 @@ The agent's tools operate with the current user's permissions. By default, the i
 
 Use `--approval deny` to reject these operations or `--approval allow` to run them without asking. In non-interactive mode, the default `ask` policy denies operations that require approval; use `--approval allow` only when unattended execution is intended. These policies are not a sandbox: approved commands run with the current user's permissions. Limit tools with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
+Press Esc to stop the current turn. Shell commands are terminated as a process group on Unix or with `taskkill /T` on Windows; the tool result reports cleanup failures and the command PID. Processes that detach from the group or tree cannot always be identified or stopped, so verify any background tasks separately.
+
 ### File-tool directory access
 
 The built-in `read`, `write`, and `edit` tools default to the directory where Aster was started. Set read and write roots independently with repeatable `--read-dir` and `--write-dir` options. Specifying a list replaces the default for that access type; use `.` explicitly if the starting directory should remain accessible:

@@ -184,6 +184,18 @@ pub(crate) async fn execute_with_access(
     args: &Value,
     sandbox: ShellSandbox,
 ) -> Result<String> {
+    let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+    execute_cancellable(access, cwd, name, args, sandbox, &mut cancel).await
+}
+
+pub(crate) async fn execute_cancellable(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    sandbox: ShellSandbox,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<String> {
     match name {
         "read" => access.read(cwd, string(args, "path")?),
         "write" => {
@@ -234,31 +246,125 @@ pub(crate) async fn execute_with_access(
             };
             process
                 .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(120), process.output())
-                .await
-                .context("command timed out after 120 seconds")??;
-            let mut text = format!(
-                "exit code: {}\n{}{}",
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "terminated".into(), |n| n.to_string()),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            if text.len() > 100_000 {
-                let mut end = 100_000;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+            #[cfg(unix)]
+            process.process_group(0);
+            let child = process.spawn().context("failed to start command")?;
+            let pid = child.id().context("command process ID unavailable")?;
+            #[cfg(unix)]
+            let mut guard = ProcessGroupGuard(Some(pid));
+            let output = child.wait_with_output();
+            tokio::pin!(output);
+            let timeout = tokio::time::sleep(Duration::from_secs(120));
+            tokio::pin!(timeout);
+            let stopped = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel) => Some("interrupted"),
+                _ = &mut timeout => Some("timed out after 120 seconds"),
+                result = &mut output => {
+                    #[cfg(unix)] { guard.0 = None; }
+                    let output = result?; return Ok(format_output(output));
                 }
-                text.truncate(end);
-                text.push_str("\n[output truncated]");
+            };
+            let reason = stopped.unwrap();
+            let cleanup = terminate_process_tree(pid).await;
+            let reaped = tokio::time::timeout(Duration::from_secs(3), &mut output).await;
+            #[cfg(unix)]
+            {
+                guard.0 = None;
             }
-            Ok(text)
+            let detail = match (cleanup, reaped) {
+                (Ok(()), Ok(Ok(_))) => "process group terminated; detached background processes cannot be verified".to_owned(),
+                (cleanup, reaped) => format!("WARNING: unable to confirm all background tasks stopped (cleanup: {}; wait: {})", cleanup.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()), if matches!(reaped, Ok(Ok(_))) { "ok" } else { "failed or timed out" }),
+            };
+            bail!("Command {reason} (PID {pid}): {detail}");
         }
         _ => bail!("unknown tool: {name}"),
     }
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<u32>);
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_process_tree(pid: u32) -> Result<()> {
+    let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn terminate_process_tree(pid: u32) -> Result<()> {
+    let status = tokio::process::Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .context("could not run taskkill")?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("taskkill failed: {status}")
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn terminate_process_tree(_: u32) -> Result<()> {
+    bail!("process-tree cleanup unsupported on this platform")
+}
+
+fn format_output(output: std::process::Output) -> String {
+    let mut text = format!(
+        "exit code: {}\n{}{}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "terminated".into(), |n| n.to_string()),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.len() > 100_000 {
+        let mut end = 100_000;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n[output truncated]");
+    }
+    text
 }
 
 #[cfg(test)]

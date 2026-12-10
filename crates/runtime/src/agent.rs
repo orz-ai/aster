@@ -230,10 +230,11 @@ impl CodingAgent {
         calls: &[ToolCall],
         index: usize,
         executing: bool,
+        detail: Option<&str>,
     ) -> Result<()> {
         for (offset, pending) in calls[index..].iter().enumerate() {
             let output = if offset == 0 && executing {
-                "Tool execution was interrupted; its result is unknown."
+                detail.unwrap_or("Tool execution was interrupted; its result is unknown.")
             } else {
                 "Tool was not executed because the response was stopped."
             };
@@ -359,7 +360,7 @@ impl CodingAgent {
                                             let decision = tokio::select! {
                                                 biased;
                                                 _ = wait_for_cancel(cancel) => {
-                                                    self.interrupt_pending(&calls, index, false)?;
+                                                    self.interrupt_pending(&calls, index, false, None)?;
                                                     return Ok(false);
                                                 }
                                                 decision = handler(request) => decision,
@@ -381,14 +382,21 @@ impl CodingAgent {
                             if !approved {
                                 Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
                             } else {
-                                tokio::select! {
-                                    biased;
-                                    _ = wait_for_cancel(cancel) => {
-                                        self.interrupt_pending(&calls, index, true)?;
-                                        return Ok(false);
-                                    }
-                                    result = tools::execute_with_access(&access, &self.session.cwd, name, &args, self.shell_sandbox) => result,
+                                let result = tools::execute_cancellable(
+                                    &access,
+                                    &self.session.cwd,
+                                    name,
+                                    &args,
+                                    self.shell_sandbox,
+                                    cancel,
+                                )
+                                .await;
+                                if *cancel.borrow() {
+                                    let detail = result.as_ref().err().map(|e| format!("{e:#}"));
+                                    self.interrupt_pending(&calls, index, true, detail.as_deref())?;
+                                    return Ok(false);
                                 }
+                                result
                             }
                         }
                     }
@@ -828,7 +836,9 @@ mod tests {
         let provider = Arc::new(CancelTestProvider {
             count: AtomicUsize::new(0),
             started: Arc::new(tokio::sync::Notify::new()),
-            tool_command: Some("echo started >> runs; sleep 1; echo finished > finished".into()),
+            tool_command: Some(
+                "(sleep 1; echo finished > finished) & echo started >> runs; wait".into(),
+            ),
         });
         let mut agent = CodingAgent::new(
             provider,
