@@ -611,7 +611,7 @@ async fn refresh_account_models(id: &str) -> Result<Selection> {
     Ok(selection)
 }
 
-pub async fn refresh_models() -> Result<String> {
+pub async fn refresh_models() -> Result<(String, bool)> {
     let accounts: Vec<_> = Config::load()?
         .providers
         .into_iter()
@@ -622,13 +622,17 @@ pub async fn refresh_models() -> Result<String> {
         bail!("没有已登录的 ChatGPT 账号");
     }
     let mut messages = Vec::new();
+    let mut has_failures = false;
     for (id, name) in accounts {
         match refresh_account_models(&id).await {
             Ok(_) => messages.push(format!("{name}: 模型列表已更新")),
-            Err(error) => messages.push(format!("{name}: 更新失败: {error:#}")),
+            Err(error) => {
+                has_failures = true;
+                messages.push(format!("{name}: 更新失败: {error:#}"));
+            }
         }
     }
-    Ok(messages.join("\n"))
+    Ok((messages.join("\n"), has_failures))
 }
 
 async fn access_token(id: &str) -> Result<String> {

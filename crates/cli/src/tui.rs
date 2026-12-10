@@ -43,8 +43,10 @@ pub enum UiEvent {
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
     ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
-    ModelsRefreshed(Result<(Config, String), String>),
-    Notice(String),
+    ModelsRefreshed(Result<(Config, String, bool), String>),
+    Success(String),
+    Warning(String),
+    Error(String),
     Approval(
         runtime::ApprovalRequest,
         tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
@@ -138,7 +140,12 @@ enum Role {
     User,
     Assistant,
     Tool,
+    ToolError,
     Notice,
+    Status,
+    Success,
+    Warning,
+    Error,
 }
 struct Message {
     role: Role,
@@ -290,11 +297,23 @@ impl App {
         Ok(())
     }
 
+    fn system_message(&mut self, role: Role, text: String) {
+        self.messages.push(Message { role, text });
+    }
     fn notice(&mut self, text: String) {
-        self.messages.push(Message {
-            role: Role::Notice,
-            text,
-        });
+        self.system_message(Role::Notice, text);
+    }
+    fn status(&mut self, text: String) {
+        self.system_message(Role::Status, text);
+    }
+    fn success(&mut self, text: String) {
+        self.system_message(Role::Success, text);
+    }
+    fn warning(&mut self, text: String) {
+        self.system_message(Role::Warning, text);
+    }
+    fn error(&mut self, text: String) {
+        self.system_message(Role::Error, text);
     }
 
     fn slash_matches(&self) -> Vec<&'static (&'static str, &'static str)> {
@@ -419,10 +438,10 @@ impl App {
             self.session_id = "（新会话，发送消息后创建）".into();
         } else if prompt == "/sessions" || prompt == "/resume" {
             if let Err(error) = self.open_sessions() {
-                self.notice(format!("读取会话列表失败: {error:#}"));
+                self.error(format!("读取会话列表失败: {error:#}"));
             }
         } else if prompt == "/session" {
-            self.notice(format!(
+            self.status(format!(
                 "会话 ID: {}\n文件: {}",
                 self.session_id,
                 self.session_path
@@ -450,7 +469,7 @@ impl App {
                 }
                 None => "上下文: 尚未统计，发送消息后更新".into(),
             };
-            self.notice(format!(
+            self.status(format!(
                 "当前模型: {}\n{}\n快捷键: Enter 发送 · Ctrl+J 换行 · Esc 停止 · /help 帮助",
                 self.model, context
             ));
@@ -466,7 +485,7 @@ impl App {
                 self.busy = true;
                 self.notice("正在浏览器中重新授权 ChatGPT。".into());
             } else if !name.is_empty() && existing.is_none() {
-                self.notice(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
+                self.warning(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
             } else {
                 self.provider_form = Some(match existing {
                     Some(p) => ProviderForm {
@@ -544,7 +563,7 @@ impl App {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.notice(format!(
+            self.status(format!(
                 "服务商列表:\n{}\n编辑: /connect 名称；删除: /providers delete 名称",
                 if list.is_empty() {
                     "（暂无，输入 /connect 添加）"
@@ -582,17 +601,17 @@ impl App {
                                 providers::delete_key(&provider.id)
                             };
                             if let Err(error) = removal {
-                                self.notice(format!("服务商已删除，但凭证删除失败: {error:#}"));
+                                self.warning(format!("服务商已删除，但凭证删除失败: {error:#}"));
                             }
                         }
-                        self.notice(format!(
+                        self.success(format!(
                             "已删除服务商 {name}。已打开的会话需要重新选择模型。"
                         ));
                     }
-                    Err(error) => self.notice(format!("删除失败: {error:#}")),
+                    Err(error) => self.error(format!("删除失败: {error:#}")),
                 }
             } else {
-                self.notice(format!("找不到服务商: {name}"));
+                self.warning(format!("找不到服务商: {name}"));
             }
         } else if prompt == "/settings" {
             let default = self
@@ -606,7 +625,7 @@ impl App {
                         .map(|p| format!("{} / {}", p.name, s.model))
                 })
                 .unwrap_or_else(|| "未设置（使用环境变量）".into());
-            self.notice(format!(
+            self.status(format!(
                 "当前模型: {}\n默认模型: {}\n配置文件: {}\n在 /models 中按 D 设置默认模型",
                 self.model,
                 default,
@@ -615,7 +634,7 @@ impl App {
                     .unwrap_or_default()
             ));
         } else if prompt.starts_with('/') {
-            self.notice(format!("未知命令: {prompt}。输入 /help 查看命令。"));
+            self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
             self.messages.push(Message {
                 role: Role::User,
@@ -642,7 +661,7 @@ impl App {
                         self.messages = session_messages(&session);
                         self.scroll = ScrollState::default();
                     }
-                    Err(error) => self.notice(format!("切换会话失败: {error}")),
+                    Err(error) => self.error(format!("切换会话失败: {error}")),
                 }
             }
             UiEvent::SessionInfo(id, path) => {
@@ -655,9 +674,9 @@ impl App {
                 match result {
                     Ok(model) => {
                         self.model = model.clone();
-                        self.notice(format!("当前模型: {model}"));
+                        self.status(format!("当前模型: {model}"));
                     }
-                    Err(error) => self.notice(format!("切换模型失败: {error}")),
+                    Err(error) => self.error(format!("切换模型失败: {error}")),
                 }
             }
             UiEvent::ChatgptLogin(result) => {
@@ -672,14 +691,14 @@ impl App {
                         self.config = config;
                         if let Some(model) = model {
                             self.model = model.clone();
-                            self.notice(format!(
+                            self.success(format!(
                                 "ChatGPT 登录成功，当前模型: {model}。输入 /models 可切换。"
                             ));
                         } else if let Some(warning) = warning {
-                            self.notice(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后输入 /refresh-models。"));
+                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后输入 /refresh-models。"));
                         }
                     }
-                    Err(error) => self.notice(format!("ChatGPT 登录失败: {error}")),
+                    Err(error) => self.error(format!("ChatGPT 登录失败: {error}")),
                 }
             }
             UiEvent::ModelsRefreshed(result) => {
@@ -688,14 +707,20 @@ impl App {
                     !(message.role == Role::Notice && message.text == "正在刷新 ChatGPT 模型列表…")
                 });
                 match result {
-                    Ok((config, message)) => {
+                    Ok((config, message, has_failures)) => {
                         self.config = config;
-                        self.notice(format!("{message}\n输入 /models 选择模型。"));
+                        if has_failures {
+                            self.warning(format!("{message}\n输入 /models 选择模型。"));
+                        } else {
+                            self.success(format!("{message}\n输入 /models 选择模型。"));
+                        }
                     }
-                    Err(error) => self.notice(format!("刷新模型失败: {error}")),
+                    Err(error) => self.error(format!("刷新模型失败: {error}")),
                 }
             }
-            UiEvent::Notice(text) => self.notice(text),
+            UiEvent::Success(text) => self.success(text),
+            UiEvent::Warning(text) => self.warning(text),
+            UiEvent::Error(text) => self.error(text),
             UiEvent::ContextUsage(used, window, fallback, input, output, compacted) => {
                 self.context_usage = Some((used, window, fallback, input, output, compacted))
             }
@@ -731,7 +756,10 @@ impl App {
                     .filter(|message| message.role == Role::Tool)
                 {
                     let preview: String = output.chars().take(1200).collect();
-                    message.text.push_str(if error { "\n错误: " } else { "\n" });
+                    if error {
+                        message.role = Role::ToolError;
+                    }
+                    message.text.push('\n');
                     message.text.push_str(&preview);
                     if output.chars().count() > 1200 {
                         message.text.push_str("…");
@@ -745,7 +773,7 @@ impl App {
                 match result {
                     Ok(true) => {}
                     Ok(false) => self.notice("已停止当前回复。".into()),
-                    Err(error) => self.notice(format!("错误: {error}")),
+                    Err(error) => self.error(error),
                 }
             }
         }
@@ -779,7 +807,11 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
             }
             domain::Message::ToolResult { result } => {
                 messages.push(Message {
-                    role: Role::Tool,
+                    role: if result.is_error {
+                        Role::ToolError
+                    } else {
+                        Role::Tool
+                    },
                     text: result.output.chars().take(1200).collect(),
                 });
             }
@@ -865,7 +897,7 @@ pub fn interactive(
 ) -> Result<()> {
     let mut app = App::new(&agent);
     if let Some(error) = agent.selection_error() {
-        app.notice(format!("会话模型不可用: {error}"));
+        app.error(format!("会话模型不可用: {error}"));
     }
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
@@ -941,9 +973,9 @@ pub fn interactive(
                 Command::RefreshModels => {
                     let result = runtime
                         .block_on(crate::chatgpt::refresh_models())
-                        .and_then(|message| {
+                        .and_then(|(message, has_failures)| {
                             agent.reload_config()?;
-                            Ok((agent.config().clone(), message))
+                            Ok((agent.config().clone(), message, has_failures))
                         })
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ModelsRefreshed(result));
@@ -951,12 +983,12 @@ pub fn interactive(
                 Command::DeleteChatgpt(id) => {
                     let revoked = runtime.block_on(crate::chatgpt::revoke(&id));
                     let deleted = crate::chatgpt::delete_credentials(&id);
-                    let message = match (revoked,deleted) {
-                        (Ok(()),Ok(())) => "ChatGPT 授权已撤销，本地凭证已删除。".to_owned(),
-                        (Err(_),Ok(())) => "本地凭证已删除，但未能确认远程授权已撤销；可在 ChatGPT 设置中断开连接。".to_owned(),
-                        (_,Err(error)) => format!("删除本地凭证失败: {error:#}"),
+                    let event = match (revoked, deleted) {
+                        (Ok(()), Ok(())) => UiEvent::Success("ChatGPT 授权已撤销，本地凭证已删除。".into()),
+                        (Err(_), Ok(())) => UiEvent::Warning("本地凭证已删除，但未能确认远程授权已撤销；可在 ChatGPT 设置中断开连接。".into()),
+                        (_, Err(error)) => UiEvent::Error(format!("删除本地凭证失败: {error:#}")),
                     };
-                    let _ = event_tx.send(UiEvent::Notice(message));
+                    let _ = event_tx.send(event);
                 }
                 Command::Run(prompt, mut cancel) => {
                     let result = runtime
@@ -1131,7 +1163,7 @@ pub fn interactive(
                             let mut form = app.provider_form.take().unwrap();
                             match app.save_provider(&form) {
                                 Ok(()) => {
-                                    app.notice("服务商已保存。输入 /models 选择模型。".into());
+                                    app.success("服务商已保存。输入 /models 选择模型。".into());
                                     command_tx.send(Command::ReloadConfig)?;
                                 }
                                 Err(error) => {
@@ -1167,11 +1199,9 @@ pub fn interactive(
                                 match config.save() {
                                     Ok(()) => {
                                         app.config = config;
-                                        app.notice("已设置新会话的默认模型。".into());
+                                        app.success("已设置新会话的默认模型。".into());
                                     }
-                                    Err(error) => {
-                                        app.notice(format!("保存默认模型失败: {error:#}"))
-                                    }
+                                    Err(error) => app.error(format!("保存默认模型失败: {error:#}")),
                                 }
                             }
                         }
@@ -1510,7 +1540,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Role::User => ("●  你", accent),
             Role::Assistant => ("✳  Aster", Color::Cyan),
             Role::Tool => ("◇  工具", Color::Yellow),
-            Role::Notice => ("!  提示", Color::Red),
+            Role::ToolError => ("×  工具失败", Color::Rgb(205, 65, 65)),
+            Role::Notice => ("·  信息", Color::Rgb(52, 121, 166)),
+            Role::Status => ("◇  状态", Color::Rgb(52, 121, 166)),
+            Role::Success => ("✓  完成", Color::Rgb(35, 132, 97)),
+            Role::Warning => ("!  注意", Color::Rgb(160, 101, 0)),
+            Role::Error => ("×  错误", Color::Rgb(205, 65, 65)),
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1523,10 +1558,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
             for line in wrapped(&message.text, width) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
-                    if message.role == Role::Tool {
-                        Style::default().fg(muted)
-                    } else {
-                        Style::default()
+                    match message.role {
+                        Role::Tool => Style::default().fg(muted),
+                        Role::ToolError | Role::Error => {
+                            Style::default().fg(Color::Rgb(205, 65, 65))
+                        }
+                        _ => Style::default(),
                     },
                 )));
             }
@@ -2049,6 +2086,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel();
         app.input = "/status".into();
         app.submit(&sender).unwrap();
+        assert!(matches!(app.messages.last().unwrap().role, Role::Status));
         let details = &app.messages.last().unwrap().text;
         assert!(details.contains(model));
         assert!(details.contains("12345"));
@@ -2449,6 +2487,79 @@ mod tests {
     #[test]
     fn wraps_wide_characters_by_display_width() {
         assert_eq!(wrapped("你好ab", 4), vec!["你好", "ab"]);
+    }
+
+    #[test]
+    fn system_messages_and_tool_errors_have_distinct_labels_and_colors() {
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            context_usage: None,
+            approval: None,
+        };
+        app.notice("ordinary information".into());
+        app.status("current state".into());
+        app.success("operation complete".into());
+        app.warning("attention needed".into());
+        app.receive(UiEvent::Finished(Err("request failed".into())));
+        app.receive(UiEvent::ToolStart {
+            name: "read".into(),
+            arguments: "file".into(),
+        });
+        app.receive(UiEvent::ToolEnd {
+            error: true,
+            output: "tool failed".into(),
+        });
+        assert!(matches!(app.messages.last().unwrap().role, Role::ToolError));
+        let mut terminal = Terminal::new(TestBackend::new(80, 32)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let cells = terminal.backend().buffer().content();
+        let visible = cells.iter().map(|c| c.symbol()).collect::<String>();
+        let compact = visible.replace(' ', "");
+        for label in ["信息", "状态", "完成", "注意", "错误", "工具失败"] {
+            assert!(compact.contains(label), "missing {label}");
+        }
+        assert!(!visible.contains("!  提示"));
+        for (symbol, color) in [
+            ("信", Color::Rgb(52, 121, 166)),
+            ("注", Color::Rgb(160, 101, 0)),
+            ("错", Color::Rgb(205, 65, 65)),
+        ] {
+            assert!(
+                cells
+                    .iter()
+                    .any(|cell| cell.symbol() == symbol && cell.fg == color),
+                "missing styled {symbol}"
+            );
+        }
+        let mut session = storage::session::Session::new(PathBuf::from("."));
+        session.messages.push(domain::Message::ToolResult {
+            result: domain::ToolResult {
+                call_id: "call".into(),
+                output: "failed".into(),
+                is_error: true,
+            },
+        });
+        assert!(matches!(
+            session_messages(&session)[0].role,
+            Role::ToolError
+        ));
     }
 
     #[test]
