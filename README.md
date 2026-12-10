@@ -68,7 +68,7 @@ cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 
 The agent's tools operate with the current user's permissions and can modify files or execute commands. Limit them with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
-In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
+In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Press Esc while a response is running to stop it and continue the conversation; already executed tool effects remain, and detached or child processes may continue running. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
 | Command | Purpose |
 | --- | --- |
@@ -113,4 +113,4 @@ The workspace is organized into six crates:
 | `ui` | GPUI desktop scaffold. |
 | `cli` | Terminal interface and command-line entry point. |
 
-Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Cancellation, retry, batch scheduling, and SQLite are not yet implemented.
+Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Retry, batch scheduling, and SQLite are not yet implemented.

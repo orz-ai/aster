@@ -29,7 +29,7 @@ pub enum UiEvent {
     Delta(String),
     ToolStart { name: String, arguments: String },
     ToolEnd { error: bool, output: String },
-    Finished(Result<(), String>),
+    Finished(Result<bool, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
@@ -39,7 +39,7 @@ pub enum UiEvent {
 }
 
 enum Command {
-    Run(String),
+    Run(String, tokio::sync::watch::Receiver<bool>),
     New,
     Switch(PathBuf),
     SelectModel(Selection),
@@ -142,6 +142,7 @@ struct App {
     model_picker: Option<ModelPicker>,
     slash_selected: usize,
     connect_picker: Option<usize>,
+    cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 #[derive(Default)]
@@ -176,6 +177,15 @@ impl ScrollState {
 }
 
 impl App {
+    fn stop_turn(&self) -> bool {
+        if let Some(cancel) = &self.cancel_turn {
+            let _ = cancel.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
     fn new(agent: &Agent) -> Self {
         let messages = session_messages(agent.session());
         Self {
@@ -196,6 +206,7 @@ impl App {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         }
     }
 
@@ -549,8 +560,10 @@ impl App {
                 role: Role::User,
                 text: prompt.clone(),
             });
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            sender.send(Command::Run(prompt, receiver))?;
+            self.cancel_turn = Some(cancel);
             self.busy = true;
-            sender.send(Command::Run(prompt))?;
         }
         Ok(false)
     }
@@ -653,11 +666,11 @@ impl App {
             }
             UiEvent::Finished(result) => {
                 self.busy = false;
-                if let Err(error) = result {
-                    self.messages.push(Message {
-                        role: Role::Notice,
-                        text: format!("错误: {error}"),
-                    });
+                self.cancel_turn = None;
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.notice("已停止当前回复。".into()),
+                    Err(error) => self.notice(format!("错误: {error}")),
                 }
             }
         }
@@ -857,9 +870,9 @@ pub fn interactive(
                     };
                     let _ = event_tx.send(UiEvent::Notice(message));
                 }
-                Command::Run(prompt) => {
+                Command::Run(prompt, mut cancel) => {
                     let result = runtime
-                        .block_on(agent.turn(&prompt))
+                        .block_on(agent.turn_cancellable(&prompt, &mut cancel))
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::SessionInfo(
                         agent.session().id.to_string(),
@@ -1083,6 +1096,9 @@ pub fn interactive(
                     }
                     continue;
                 }
+                if key.code == KeyCode::Esc && app.stop_turn() {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Tab => {
                         app.complete_slash_selection();
@@ -1291,7 +1307,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.busy {
         lines.push(Line::from(Span::styled(
-            "  ✳ 正在思考…",
+            if app.cancel_turn.is_some() {
+                "  ✳ 正在处理…  ·  Esc 停止"
+            } else {
+                "  ✳ 正在处理…"
+            },
             Style::default().fg(accent),
         )));
     }
@@ -1713,6 +1733,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1783,6 +1804,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1818,6 +1840,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1910,7 +1933,13 @@ mod tests {
         app.input = "你好".into();
         app.cursor = app.input.len();
         app.submit(&sender).unwrap();
-        assert!(matches!(receiver.try_recv(), Ok(Command::Run(text)) if text == "你好"));
+        let Command::Run(text, cancel) = receiver.try_recv().unwrap() else {
+            panic!("expected a run command");
+        };
+        assert_eq!(text, "你好");
+        assert!(!*cancel.borrow());
+        assert!(app.stop_turn());
+        assert!(*cancel.borrow());
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let top: String = terminal
             .backend()
@@ -1948,6 +1977,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -1959,7 +1989,7 @@ mod tests {
             error: false,
             output: "content".into(),
         });
-        app.receive(UiEvent::Finished(Ok(())));
+        app.receive(UiEvent::Finished(Ok(true)));
         assert_eq!(app.messages[0].text, "你好");
         assert!(app.messages[1].text.contains("content"));
         assert!(!app.busy);
@@ -1989,6 +2019,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -2026,6 +2057,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -2078,6 +2110,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);
