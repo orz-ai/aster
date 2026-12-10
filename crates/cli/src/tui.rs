@@ -1566,6 +1566,8 @@ fn draw(frame: &mut Frame, app: &mut App) {
             lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
         }
         lines.push(Line::from("仅支持 OpenAI Chat Completions 兼容接口"));
+        #[cfg(unix)]
+        lines.push(Line::from("无系统凭证库时，Key 将以私有明文文件保存"));
         lines.push(Line::from("Key 字段按 Ctrl+K 可移除已保存的 Key"));
         frame.render_widget(
             Paragraph::new(lines)
