@@ -2,6 +2,7 @@ mod agent;
 mod chatgpt;
 mod markdown;
 mod providers;
+mod terminal_backend;
 mod tui;
 
 use std::io::{IsTerminal, Read, Write};
