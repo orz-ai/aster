@@ -1,0 +1,25 @@
+name: Terminal rendering tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  terminal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test terminal output positioning
+        run: cargo test --locked -p cli --no-default-features --bin aster terminal_backend::tests
+      - name: Test terminal interface
+        run: cargo test --locked -p cli --no-default-features --bin aster tui::tests

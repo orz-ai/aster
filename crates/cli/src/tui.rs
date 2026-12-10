@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::agent::Agent;
 use crate::providers::{self, Config, Provider, Selection};
+use crate::terminal_backend::TerminalBackend;
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -17,7 +18,6 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -744,7 +744,7 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
 }
 
 struct Screen {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<TerminalBackend<Stdout>>,
     keyboard_enhanced: bool,
 }
 impl Screen {
@@ -766,7 +766,7 @@ impl Screen {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        match Terminal::new(CrosstermBackend::new(stdout)) {
+        match Terminal::new(TerminalBackend::new(stdout)) {
             Ok(mut terminal) => {
                 let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
                     .unwrap_or(false)
@@ -2036,13 +2036,14 @@ mod tests {
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
         let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
+        let original_screen = terminal.backend().buffer().clone();
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
             runtime::ApprovalRequest {
                 cwd: PathBuf::from("/project"),
                 tool: "write".into(),
                 shell_sandbox: runtime::ShellSandbox::Off,
-                arguments: serde_json::json!({"path": "output.txt", "content": "example"}),
+                arguments: serde_json::json!({"path": "output.txt", "content": "example 静夜思\n床前明月光，疑是地上霜。"}),
             },
             reply,
         ));
@@ -2057,11 +2058,38 @@ mod tests {
             .collect();
         assert!(approval_screen.contains("output.txt"));
         assert!(approval_screen.contains("example"));
-        for (width, height) in [(44, 10), (12, 5)] {
+        for (width, height) in [(44, 10), (80, 24), (120, 30), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|f| draw(f, &mut app)).unwrap();
+            if width >= 44 && height >= 10 {
+                let popup = centered(90, 20, Rect::new(0, 0, width, height));
+                let buffer = small.backend().buffer();
+                assert_eq!(buffer[(popup.x, popup.y)].symbol(), "┌");
+                assert_eq!(buffer[(popup.x + popup.width - 1, popup.y)].symbol(), "┐");
+                assert_eq!(buffer[(popup.x, popup.y + popup.height - 1)].symbol(), "└");
+                assert_eq!(
+                    buffer[(popup.x + popup.width - 1, popup.y + popup.height - 1)].symbol(),
+                    "┘"
+                );
+            }
         }
+        app.approval.as_mut().unwrap().scroll = 2;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
         app.approval = None;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let restored = terminal.backend().buffer();
+        let changed: Vec<_> = restored
+            .content()
+            .iter()
+            .zip(original_screen.content())
+            .enumerate()
+            .filter(|(_, (a, b))| a.symbol() != b.symbol())
+            .map(|(i, (a, b))| (i % 80, i / 80, a.symbol().to_owned(), b.symbol().to_owned()))
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "screen contents not restored: {changed:?}"
+        );
         assert!(matches!(
             response.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
