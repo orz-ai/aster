@@ -18,6 +18,12 @@ pub struct OpenAiProvider {
     model: String,
 }
 
+fn model_request_error(error: reqwest::Error) -> BackendError {
+    // URLs can contain credentials or query parameters; retain the cause, not the URL.
+    let error = anyhow::Error::new(error.without_url());
+    BackendError::Request(format!("send model request: {error:#}"))
+}
+
 impl OpenAiProvider {
     /// Reads provider settings without requiring credentials until a request is made.
     pub fn from_env(model: Option<String>) -> Result<Self, BackendError> {
@@ -94,7 +100,7 @@ impl ModelProvider for OpenAiProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|error| BackendError::Request(format!("send model request: {error}")))?;
+            .map_err(model_request_error)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -201,6 +207,25 @@ impl AgentRunner for MockAgent {
 mod tests {
     use super::*;
     use domain::ToolResult;
+
+    #[tokio::test]
+    async fn connection_error_includes_cause_without_request_url() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        drop(socket);
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/?token=private-value"))
+            .send()
+            .await
+            .unwrap_err();
+        let message = model_request_error(error).to_string();
+        assert!(message.contains("send model request"));
+        assert!(message.contains("Connect"));
+        assert!(!message.contains("private-value"));
+    }
 
     #[test]
     fn openai_conversion_round_trips_tool_calls_and_results() {
