@@ -18,6 +18,7 @@ pub struct CodingAgentRunner {
     selected_tools: Vec<String>,
     approval_policy: ApprovalPolicy,
     file_access: Option<FileAccess>,
+    shell_sandbox: crate::ShellSandbox,
 }
 
 impl CodingAgentRunner {
@@ -32,6 +33,7 @@ impl CodingAgentRunner {
             selected_tools,
             approval_policy: ApprovalPolicy::Ask,
             file_access: None,
+            shell_sandbox: crate::ShellSandbox::Off,
         }
     }
 
@@ -41,6 +43,11 @@ impl CodingAgentRunner {
     }
     pub fn with_file_access(mut self, access: FileAccess) -> Self {
         self.file_access = Some(access);
+        self
+    }
+
+    pub fn with_shell_sandbox(mut self, sandbox: crate::ShellSandbox) -> Self {
+        self.shell_sandbox = sandbox;
         self
     }
 
@@ -65,6 +72,7 @@ impl CodingAgentRunner {
         );
         agent.set_event_handler(on_event);
         agent.set_approval_policy(self.approval_policy);
+        agent.set_shell_sandbox(self.shell_sandbox);
         if let Some(access) = &self.file_access {
             agent.set_file_access(access.clone());
         }

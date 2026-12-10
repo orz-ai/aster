@@ -36,6 +36,7 @@ pub struct ApprovalRequest {
     pub cwd: PathBuf,
     pub tool: String,
     pub arguments: Value,
+    pub shell_sandbox: crate::ShellSandbox,
 }
 
 pub type ApprovalHandler = Arc<
@@ -54,6 +55,7 @@ pub struct CodingAgent {
     approval_handler: Option<ApprovalHandler>,
     approved_operations: HashSet<(String, String)>,
     file_access: Result<FileAccess, String>,
+    shell_sandbox: crate::ShellSandbox,
 }
 
 impl CodingAgent {
@@ -77,6 +79,7 @@ impl CodingAgent {
             approval_handler: None,
             approved_operations: HashSet::new(),
             file_access,
+            shell_sandbox: crate::ShellSandbox::Off,
         }
     }
 
@@ -92,6 +95,10 @@ impl CodingAgent {
     }
     pub fn set_file_access(&mut self, access: FileAccess) {
         self.file_access = Ok(access);
+        self.approved_operations.clear();
+    }
+    pub fn set_shell_sandbox(&mut self, sandbox: crate::ShellSandbox) {
+        self.shell_sandbox = sandbox;
         self.approved_operations.clear();
     }
     pub fn set_provider(
@@ -347,6 +354,7 @@ impl CodingAgent {
                                                 cwd: self.session.cwd.clone(),
                                                 tool: name.clone(),
                                                 arguments: args.clone(),
+                                                shell_sandbox: self.shell_sandbox,
                                             };
                                             let decision = tokio::select! {
                                                 biased;
@@ -379,7 +387,7 @@ impl CodingAgent {
                                         self.interrupt_pending(&calls, index, true)?;
                                         return Ok(false);
                                     }
-                                    result = tools::execute_with_access(&access, &self.session.cwd, name, &args) => result,
+                                    result = tools::execute_with_access(&access, &self.session.cwd, name, &args, self.shell_sandbox) => result,
                                 }
                             }
                         }

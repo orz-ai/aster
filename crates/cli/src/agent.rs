@@ -108,6 +108,9 @@ impl Agent {
     pub fn set_approval_policy(&mut self, policy: runtime::ApprovalPolicy) {
         self.inner.set_approval_policy(policy);
     }
+    pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
+        self.inner.set_shell_sandbox(sandbox);
+    }
     pub fn set_file_access(&mut self, access: runtime::FileAccess) {
         self.inner.set_file_access(access);
     }

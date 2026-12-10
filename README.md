@@ -96,6 +96,19 @@ Sessions are saved under `.aster/sessions` in the current directory. Use `--cont
 
 In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
 
+### Shell sandbox
+
+On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP networking is disabled by default; `--sandbox-network on` enables it. For example:
+
+```sh
+aster --sandbox restricted
+aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
+```
+
+The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read roots and read and write the write roots (writable directories cannot be made write-only). The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories.
+
+Disabling networking uses a Linux network namespace and blocks direct host IP networking. Unix sockets in an authorized directory can still connect to host services and provide indirect network access, so this is not a complete network firewall. Take care with hard links, sensitive files inside authorized roots, and concurrent root replacement. This is not a container or VM security boundary. It requires `/usr/bin/bwrap`, kernel namespace support, and sufficient permissions; commands fail without an unsandboxed fallback when unavailable. Restricted mode is not yet supported on macOS or Windows.
+
 ## Development
 
 ```sh
