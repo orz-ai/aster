@@ -20,6 +20,7 @@ pub use agent::{
 };
 pub use coding_runner::CodingAgentRunner;
 pub use file_access::FileAccess;
+pub use tools::ShellSandbox;
 
 pub struct Runner {
     agent: Arc<dyn AgentRunner>,

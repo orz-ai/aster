@@ -98,6 +98,19 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 供应商表单中，Ctrl+A 清空当前字段；选中 API Key 字段时，Ctrl+K 可移除已保存的密钥。
 
+### 命令沙箱
+
+Linux 上安装 `bubblewrap` 后，可用 `--sandbox restricted` 为 `bash` 工具启用隔离；默认关闭 IP 网络，使用 `--sandbox-network on` 允许网络。例：
+
+```sh
+aster --sandbox restricted
+aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
+```
+
+沙箱只影响 shell 工具，不影响模型供应商连接、内置文件工具、会话或 `@path` 输入；操作确认策略仍然生效。命令可读取配置的读目录，并可读取和写入写目录（可写目录不能保证只写）。沙箱还只读挂载 `/usr` 和系统程序目录，提供临时 `/tmp`，清空原有环境变量；因此部分开发工具、凭据和代理需要另行配置。沙箱根目录不得与系统目录冲突。
+
+网络关闭使用 Linux 网络命名空间，阻止直接访问宿主机 IP 网络；如果授权目录包含可连接的 Unix 套接字，命令仍可能借助宿主服务访问网络，请勿将此模式当作完整的网络防火墙。硬链接、授权目录中的敏感文件和并发目录替换也需谨慎处理。该功能不是容器或虚拟机安全边界。需要 `/usr/bin/bwrap`、内核命名空间支持和相应权限；不可用时命令执行失败，不会自动降级。macOS 和 Windows 暂不支持此模式。
+
 ## 开发
 
 ```sh
