@@ -92,6 +92,16 @@ cargo run --locked -p cli -- run    # Built-in smoke case
 cargo run --locked -p cli -- ui     # Desktop scaffold
 ```
 
+Every push to `main` builds the default CLI for Linux x64, Windows x64,
+macOS Intel, and macOS Apple Silicon. After all four builds pass, GitHub
+Actions publishes their archives and SHA-256 checksums to a GitHub Release
+named `build-<commit-sha>`. Re-running the workflow updates the same release.
+These builds are not code-signed or notarized.
+
+To build and package locally on a matching host, install Python 3 and the Rust
+target, then run `python scripts/package.py --target <rust-target-triple>
+--version <version>`. Archives are written to `dist/`.
+
 The workspace is organized into six crates:
 
 | Crate | Responsibility |
