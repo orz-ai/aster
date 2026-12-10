@@ -84,6 +84,16 @@ impl Agent {
         }
         self.inner.turn(prompt).await
     }
+    pub async fn turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool> {
+        if let Some(error) = &self.selection_error {
+            anyhow::bail!("{error}");
+        }
+        self.inner.turn_cancellable(prompt, cancel).await
+    }
     pub fn clear(&mut self) {
         self.inner.clear();
         self.inner.session.model_selection = self

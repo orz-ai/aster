@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use domain::{
@@ -86,6 +86,16 @@ impl CodingAgent {
     }
 
     pub async fn turn(&mut self, prompt: &str) -> Result<()> {
+        let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+        self.turn_cancellable(prompt, &mut cancel).await.map(|_| ())
+    }
+
+    /// Returns false when the current turn was cancelled.
+    pub async fn turn_cancellable(
+        &mut self,
+        prompt: &str,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool> {
         self.prepare_log()?;
         if let (Some(path), Some(selection)) = (&self.session_path, &self.session.model_selection) {
             if self.session_dir.is_some() {
@@ -122,7 +132,7 @@ impl CodingAgent {
         self.record_message(Message::User {
             text: prompt.into(),
         })?;
-        self.run_turn().await
+        self.run_turn(cancel).await
     }
 
     fn prepare_log(&mut self) -> Result<()> {
@@ -155,8 +165,11 @@ impl CodingAgent {
         Ok(())
     }
 
-    async fn run_turn(&mut self) -> Result<()> {
+    async fn run_turn(&mut self, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<bool> {
         for _ in 0..50 {
+            if *cancel.borrow() {
+                return Ok(false);
+            }
             let mut messages = vec![Message::System {
                 text: system_prompt(&self.session.cwd),
             }];
@@ -166,18 +179,29 @@ impl CodingAgent {
                 .filter(|definition| self.selected_tools.contains(&definition.name))
                 .collect();
             let event_handler = self.on_event.clone();
-            let on_output: OutputHandler =
-                Arc::new(move |text| event_handler(AgentEvent::TextDelta(text)));
-            let response = self
-                .provider
-                .complete(
+            let partial = Arc::new(Mutex::new(String::new()));
+            let streamed = partial.clone();
+            let on_output: OutputHandler = Arc::new(move |text| {
+                streamed.lock().unwrap().push_str(&text);
+                event_handler(AgentEvent::TextDelta(text));
+            });
+            let response = tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel) => {
+                    let text = partial.lock().unwrap().clone();
+                    if !text.is_empty() {
+                        self.record_message(Message::Assistant { content: vec![ContentBlock::Text { text }] })?;
+                    }
+                    return Ok(false);
+                }
+                response = self.provider.complete(
                     ModelRequest {
                         messages,
                         tools: definitions,
                     },
                     on_output,
-                )
-                .await?;
+                ) => response?,
+            };
             let text = response.output.text();
             let calls: Vec<_> = response
                 .output
@@ -197,9 +221,9 @@ impl CodingAgent {
                 final_message: calls.is_empty(),
             });
             if calls.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
-            for call in calls {
+            for (index, call) in calls.iter().enumerate() {
                 let id = &call.id;
                 let name = &call.name;
                 let raw = &call.arguments;
@@ -210,7 +234,29 @@ impl CodingAgent {
                 });
                 let result = match serde_json::from_str::<Value>(raw) {
                     Ok(args) if self.selected_tools.iter().any(|tool| tool == name) => {
-                        tools::execute(&self.session.cwd, name, &args).await
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(cancel) => {
+                                for (offset, pending) in calls[index..].iter().enumerate() {
+                                    let output = if offset == 0 {
+                                        "Tool execution was interrupted; its result is unknown."
+                                    } else {
+                                        "Tool was not executed because the response was stopped."
+                                    };
+                                    if offset == 0 {
+                                        (self.on_event)(AgentEvent::ToolEnd {
+                                            id: pending.id.clone(), name: pending.name.clone(),
+                                            error: true, output: output.into(),
+                                        });
+                                    }
+                                    self.record_message(Message::ToolResult { result: ToolResult {
+                                        call_id: pending.id.clone(), output: output.into(), is_error: true,
+                                    }})?;
+                                }
+                                return Ok(false);
+                            }
+                            result = tools::execute(&self.session.cwd, name, &args) => result,
+                        }
                     }
                     Ok(_) => Err(anyhow::anyhow!("tool is not enabled: {name}")),
                     Err(error) => Err(error.into()),
@@ -236,8 +282,19 @@ impl CodingAgent {
     }
 }
 
+async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 fn system_prompt(cwd: &Path) -> String {
-    let mut prompt = format!("You are aster, a coding assistant working in {}. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results. Use PowerShell on Windows.", cwd.display());
+    let mut prompt = format!("You are aster, a coding assistant working in {}. The current execution environment is {} ({}). The bash tool executes commands using {}; write commands for that shell and environment. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results.", cwd.display(), std::env::consts::OS, std::env::consts::ARCH, tools::shell_description());
     if let Ok(instructions) = std::fs::read_to_string(cwd.join("AGENTS.md")) {
         prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
         prompt.push_str(&instructions);
@@ -249,7 +306,140 @@ fn system_prompt(cwd: &Path) -> String {
 mod tests {
     use super::*;
     use domain::{AssistantMessage, BackendError, ModelResponse, ToolCall};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    struct CancelTestProvider {
+        count: AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+        tool_command: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for CancelTestProvider {
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            output: OutputHandler,
+        ) -> Result<ModelResponse, BackendError> {
+            if self.count.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(command) = &self.tool_command {
+                    return Ok(ModelResponse {
+                        output: AssistantMessage {
+                            content: vec![ContentBlock::ToolCall {
+                                call: ToolCall {
+                                    id: "call-1".into(),
+                                    name: "bash".into(),
+                                    arguments: serde_json::json!({"command": command}).to_string(),
+                                },
+                            }],
+                        },
+                        streamed: false,
+                    });
+                }
+                output("部分回复".into());
+                self.started.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(ModelResponse {
+                    output: AssistantMessage {
+                        content: vec![ContentBlock::Text {
+                            text: "继续完成".into(),
+                        }],
+                    },
+                    streamed: false,
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_preserves_partial_reply_and_allows_next_turn() {
+        let dir = std::env::temp_dir().join(format!("aster-cancel-{}", uuid::Uuid::new_v4()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(CancelTestProvider {
+            count: AtomicUsize::new(0),
+            started: started.clone(),
+            tool_command: None,
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            Some(dir.clone()),
+            None,
+            vec![],
+        );
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let (result, ()) = tokio::join!(agent.turn_cancellable("first", &mut cancel), async {
+            started.notified().await;
+            sender.send(true).unwrap();
+        });
+        assert!(!result.unwrap());
+        assert!(
+            matches!(agent.session.messages.last(), Some(Message::Assistant { content }) if matches!(&content[..], [ContentBlock::Text { text }] if text == "部分回复"))
+        );
+        let path = agent.session_path().unwrap().to_owned();
+        assert_eq!(
+            Session::load(&path).unwrap().messages,
+            agent.session.messages
+        );
+        agent.turn("next").await.unwrap();
+        assert!(
+            matches!(agent.session.messages.last(), Some(Message::Assistant { content }) if matches!(&content[..], [ContentBlock::Text { text }] if text == "继续完成"))
+        );
+        assert_eq!(
+            Session::load(&path).unwrap().messages,
+            agent.session.messages
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_during_tool_records_interruption_without_rerunning() {
+        let dir = std::env::temp_dir().join(format!("aster-cancel-tool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = Arc::new(CancelTestProvider {
+            count: AtomicUsize::new(0),
+            started: Arc::new(tokio::sync::Notify::new()),
+            tool_command: Some("echo started >> runs; sleep 1; echo finished > finished".into()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            Some(dir.clone()),
+            None,
+            vec!["bash".into()],
+        );
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let (result, ()) = tokio::join!(agent.turn_cancellable("first", &mut cancel), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !dir.join("runs").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            sender.send(true).unwrap();
+        });
+        assert!(!result.unwrap());
+        assert!(
+            matches!(agent.session.messages.last(), Some(Message::ToolResult { result }) if result.is_error && result.output.contains("interrupted"))
+        );
+        let path = agent.session_path().unwrap().to_owned();
+        agent.turn("next").await.unwrap();
+        assert_eq!(
+            Session::load(&path).unwrap().messages,
+            agent.session.messages
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(!dir.join("finished").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("runs")).unwrap(),
+            "started\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct FakeProvider {
         requests: Mutex<Vec<ModelRequest>>,
@@ -288,6 +478,17 @@ mod tests {
         agent.set_event_handler(Arc::new(move |event| collected.lock().unwrap().push(event)));
         agent.turn("question").await.unwrap();
         let requests = provider.requests.lock().unwrap();
+        let Message::System { text } = &requests[0].messages[0] else {
+            panic!("expected system prompt");
+        };
+        assert!(text.contains(std::env::consts::OS));
+        assert!(text.contains(std::env::consts::ARCH));
+        assert!(text.contains(tools::shell_description()));
+        let shell_tool = tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "bash")
+            .unwrap();
+        assert!(shell_tool.description.contains(tools::shell_description()));
         assert_eq!(requests[0].tools.len(), 1);
         assert_eq!(requests[0].tools[0].name, "read");
         assert_eq!(

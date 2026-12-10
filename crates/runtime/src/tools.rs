@@ -4,6 +4,14 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) fn shell_description() -> &'static str {
+    if cfg!(windows) {
+        "PowerShell (powershell.exe -NoProfile -NonInteractive -Command)"
+    } else {
+        "POSIX shell (sh -c), not PowerShell"
+    }
+}
+
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         definition(
@@ -23,7 +31,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         definition(
             "bash",
-            "Run a shell command in the working directory (PowerShell on Windows).",
+            &format!(
+                "Run a shell command in the working directory using {}.",
+                shell_description()
+            ),
             json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
         ),
     ]

@@ -9,7 +9,8 @@ use anyhow::Result;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -19,7 +20,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame, Terminal,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -28,7 +29,7 @@ pub enum UiEvent {
     Delta(String),
     ToolStart { name: String, arguments: String },
     ToolEnd { error: bool, output: String },
-    Finished(Result<(), String>),
+    Finished(Result<bool, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
@@ -38,7 +39,7 @@ pub enum UiEvent {
 }
 
 enum Command {
-    Run(String),
+    Run(String, tokio::sync::watch::Receiver<bool>),
     New,
     Switch(PathBuf),
     SelectModel(Selection),
@@ -141,6 +142,7 @@ struct App {
     model_picker: Option<ModelPicker>,
     slash_selected: usize,
     connect_picker: Option<usize>,
+    cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 #[derive(Default)]
@@ -175,6 +177,15 @@ impl ScrollState {
 }
 
 impl App {
+    fn stop_turn(&self) -> bool {
+        if let Some(cancel) = &self.cancel_turn {
+            let _ = cancel.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
     fn new(agent: &Agent) -> Self {
         let messages = session_messages(agent.session());
         Self {
@@ -195,6 +206,7 @@ impl App {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         }
     }
 
@@ -548,8 +560,10 @@ impl App {
                 role: Role::User,
                 text: prompt.clone(),
             });
+            let (cancel, receiver) = tokio::sync::watch::channel(false);
+            sender.send(Command::Run(prompt, receiver))?;
+            self.cancel_turn = Some(cancel);
             self.busy = true;
-            sender.send(Command::Run(prompt))?;
         }
         Ok(false)
     }
@@ -652,11 +666,11 @@ impl App {
             }
             UiEvent::Finished(result) => {
                 self.busy = false;
-                if let Err(error) = result {
-                    self.messages.push(Message {
-                        role: Role::Notice,
-                        text: format!("错误: {error}"),
-                    });
+                self.cancel_turn = None;
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => self.notice("已停止当前回复。".into()),
+                    Err(error) => self.notice(format!("错误: {error}")),
                 }
             }
         }
@@ -702,6 +716,7 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
 
 struct Screen {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    keyboard_enhanced: bool,
 }
 impl Screen {
     fn open() -> Result<Self> {
@@ -723,7 +738,22 @@ impl Screen {
             return Err(error.into());
         }
         match Terminal::new(CrosstermBackend::new(stdout)) {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(mut terminal) => {
+                let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
+                    .unwrap_or(false)
+                    && execute!(
+                        terminal.backend_mut(),
+                        PushKeyboardEnhancementFlags(
+                            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                        )
+                    )
+                    .is_ok();
+                Ok(Self {
+                    terminal,
+                    keyboard_enhanced,
+                })
+            }
             Err(error) => {
                 let _ = execute!(
                     io::stdout(),
@@ -739,6 +769,9 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.keyboard_enhanced {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
@@ -837,9 +870,9 @@ pub fn interactive(
                     };
                     let _ = event_tx.send(UiEvent::Notice(message));
                 }
-                Command::Run(prompt) => {
+                Command::Run(prompt, mut cancel) => {
                     let result = runtime
-                        .block_on(agent.turn(&prompt))
+                        .block_on(agent.turn_cancellable(&prompt, &mut cancel))
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::SessionInfo(
                         agent.session().id.to_string(),
@@ -1063,6 +1096,9 @@ pub fn interactive(
                     }
                     continue;
                 }
+                if key.code == KeyCode::Esc && app.stop_turn() {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Tab => {
                         app.complete_slash_selection();
@@ -1078,11 +1114,7 @@ pub fn interactive(
                         app.cursor = 0;
                         app.reset_slash_selection();
                     }
-                    KeyCode::Enter
-                        if key
-                            .modifiers
-                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-                    {
+                    _ if is_newline_key(key) => {
                         app.input.insert(app.cursor, '\n');
                         app.cursor += 1;
                         app.reset_slash_selection();
@@ -1150,6 +1182,14 @@ pub fn interactive(
     Ok(())
 }
 
+fn is_newline_key(key: KeyEvent) -> bool {
+    (key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+        || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+}
+
 fn handle_mouse(app: &mut App, kind: MouseEventKind) {
     match kind {
         MouseEventKind::ScrollUp => app.scroll.up(3),
@@ -1179,6 +1219,8 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    let popup_fg = Color::Rgb(230, 234, 235);
+    let popup_bg = Color::Rgb(30, 34, 36);
     let area = frame.area();
     let home = app.messages.is_empty() && !app.busy;
     let input_width = if home { area.width.min(76) } else { area.width }
@@ -1205,7 +1247,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         ]
     } else {
         let chunks = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
@@ -1217,11 +1259,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let muted = Color::Rgb(130, 140, 145);
     let title = Line::from(vec![
         Span::styled(
-            " ✳ aster ",
+            " ✳ ASTER ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  coding agent", Style::default().fg(muted)),
-        Span::raw("    "),
+        Span::styled("  /  对话", Style::default().fg(muted)),
+        Span::raw("   "),
         Span::styled(&app.cwd, Style::default().fg(muted)),
     ]);
     if !home {
@@ -1238,10 +1280,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let mut lines: Vec<Line> = Vec::new();
     for message in &app.messages {
         let (label, color) = match message.role {
-            Role::User => ("› 你", accent),
-            Role::Assistant => ("✳ aster", Color::Cyan),
-            Role::Tool => ("  工具", Color::Yellow),
-            Role::Notice => ("  提示", Color::Red),
+            Role::User => ("●  你", accent),
+            Role::Assistant => ("✳  Aster", Color::Cyan),
+            Role::Tool => ("◇  工具", Color::Yellow),
+            Role::Notice => ("!  提示", Color::Red),
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1254,18 +1296,22 @@ fn draw(frame: &mut Frame, app: &mut App) {
             for line in wrapped(&message.text, width) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
-                    Style::default().fg(if message.role == Role::Tool {
-                        muted
+                    if message.role == Role::Tool {
+                        Style::default().fg(muted)
                     } else {
-                        Color::White
-                    }),
+                        Style::default()
+                    },
                 )));
             }
         }
     }
     if app.busy {
         lines.push(Line::from(Span::styled(
-            "  · 正在处理…",
+            if app.cancel_turn.is_some() {
+                "  ✳ 正在处理…  ·  Esc 停止"
+            } else {
+                "  ✳ 正在处理…"
+            },
             Style::default().fg(accent),
         )));
     }
@@ -1327,16 +1373,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     let input_block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
         .title(if app.busy {
-            " 输入 · 处理中 "
+            " 消息 · 正在处理 "
         } else {
-            " 输入消息 "
+            " 消息 "
         });
     let inner = input_block.inner(layout[2]);
     frame.render_widget(input_block, layout[2]);
     let prompt = if app.input.is_empty() {
-        "描述任务，输入 / 查看命令"
+        "输入消息，或输入 / 查看命令"
     } else {
         &app.input
     };
@@ -1355,11 +1402,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 ),
                 Span::styled(
                     text,
-                    Style::default().fg(if app.input.is_empty() {
-                        muted
+                    if app.input.is_empty() {
+                        Style::default().fg(muted)
                     } else {
-                        Color::White
-                    }),
+                        Style::default()
+                    },
                 ),
             ])
         })
@@ -1383,7 +1430,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
-                "  Enter 发送  ·  Alt+Enter 换行  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
+                "  Enter 发送  ·  Ctrl+J 换行  ·  滚轮滚动  ·  /help 帮助  ·  Ctrl+C 退出",
                 Style::default().fg(muted),
             ),
         ])),
@@ -1427,7 +1474,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         if index == app.slash_selected {
                             Style::default().fg(accent).add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(Color::White)
+                            Style::default().fg(popup_fg)
                         },
                     )
                 })
@@ -1440,7 +1487,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(accent)),
                     )
-                    .style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)),
+                    .style(Style::default().bg(popup_bg).fg(popup_fg)),
                 popup,
             );
         }
@@ -1449,7 +1496,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let area = centered(60, 12, area);
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
-            .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(Color::Rgb(30, 34, 36)).fg(Color::White)), area);
+            .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
         let popup = centered(58, 8, area);
@@ -1462,7 +1509,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1479,7 +1526,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1504,7 +1551,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == picker.selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1518,7 +1565,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             area,
         );
     }
@@ -1554,7 +1601,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if i == form.field {
                     Style::default().fg(accent)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
             lines.push(Line::from(""));
@@ -1577,7 +1624,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1610,7 +1657,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 if index == picker.selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(popup_fg)
                 },
             ));
         }
@@ -1626,7 +1673,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
-                .style(Style::default().bg(Color::Rgb(30, 34, 36))),
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
             popup,
         );
     }
@@ -1648,6 +1695,25 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn recognizes_multiline_keys_without_changing_plain_enter() {
+        for key in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ] {
+            assert!(is_newline_key(key));
+        }
+        assert!(!is_newline_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(!is_newline_key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
     fn provider_form_masks_api_key() {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         let mut app = App {
@@ -1667,6 +1733,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1737,6 +1804,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1772,6 +1840,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1785,6 +1854,15 @@ mod tests {
         assert!(screen.contains("test-model"));
         assert!(screen.contains('你'));
         assert!(screen.contains('好'));
+        let input_cell = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "好")
+            .unwrap();
+        assert_eq!(input_cell.fg, Color::Reset);
+        assert_eq!(input_cell.bg, Color::Reset);
         let rows: Vec<String> = terminal
             .backend()
             .buffer()
@@ -1793,7 +1871,7 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
-        let input_row = rows.iter().position(|row| row.contains('输')).unwrap();
+        let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
         for (width, height) in [(30, 12), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1802,6 +1880,20 @@ mod tests {
         app.input = "/".into();
         app.cursor = 1;
         app.reset_slash_selection();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (row, column) = buffer
+            .content()
+            .chunks(80)
+            .enumerate()
+            .find_map(|(row, cells)| {
+                let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+                text.find("/resume").map(|column| (row, column))
+            })
+            .expect("unselected command should be visible");
+        let cell = &buffer[(column as u16, row as u16)];
+        assert_eq!(cell.fg, Color::Rgb(230, 234, 235));
+        assert_eq!(cell.bg, Color::Rgb(30, 34, 36));
         for _ in 0..SLASH_COMMANDS.len() {
             assert!(app.move_slash_selection(true));
         }
@@ -1841,7 +1933,13 @@ mod tests {
         app.input = "你好".into();
         app.cursor = app.input.len();
         app.submit(&sender).unwrap();
-        assert!(matches!(receiver.try_recv(), Ok(Command::Run(text)) if text == "你好"));
+        let Command::Run(text, cancel) = receiver.try_recv().unwrap() else {
+            panic!("expected a run command");
+        };
+        assert_eq!(text, "你好");
+        assert!(!*cancel.borrow());
+        assert!(app.stop_turn());
+        assert!(*cancel.borrow());
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let top: String = terminal
             .backend()
@@ -1851,7 +1949,7 @@ mod tests {
             .take(80)
             .map(|cell| cell.symbol())
             .collect();
-        assert!(top.contains("aster"));
+        assert!(top.contains("ASTER"));
         assert!(app.busy);
     }
     #[test]
@@ -1879,6 +1977,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -1890,7 +1989,7 @@ mod tests {
             error: false,
             output: "content".into(),
         });
-        app.receive(UiEvent::Finished(Ok(())));
+        app.receive(UiEvent::Finished(Ok(true)));
         assert_eq!(app.messages[0].text, "你好");
         assert!(app.messages[1].text.contains("content"));
         assert!(!app.busy);
@@ -1920,6 +2019,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -1957,6 +2057,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -2009,6 +2110,7 @@ mod tests {
             model_picker: None,
             slash_selected: 0,
             connect_picker: None,
+            cancel_turn: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);
