@@ -1,6 +1,7 @@
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::Agent;
@@ -20,15 +21,21 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
-    ToolStart { name: String, arguments: String },
-    ToolEnd { error: bool, output: String },
+    ToolStart {
+        name: String,
+        arguments: String,
+    },
+    ToolEnd {
+        error: bool,
+        output: String,
+    },
     Finished(Result<bool, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
@@ -36,6 +43,17 @@ pub enum UiEvent {
     ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
     ModelsRefreshed(Result<(Config, String), String>),
     Notice(String),
+    Approval(
+        runtime::ApprovalRequest,
+        tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
+    ),
+}
+
+struct ApprovalPrompt {
+    request: runtime::ApprovalRequest,
+    reply: tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
+    selected: usize,
+    scroll: u16,
 }
 
 enum Command {
@@ -143,6 +161,7 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
+    approval: Option<ApprovalPrompt>,
 }
 
 #[derive(Default)]
@@ -207,6 +226,7 @@ impl App {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         }
     }
 
@@ -633,6 +653,14 @@ impl App {
                 }
             }
             UiEvent::Notice(text) => self.notice(text),
+            UiEvent::Approval(request, reply) => {
+                self.approval = Some(ApprovalPrompt {
+                    request,
+                    reply,
+                    selected: 2,
+                    scroll: 0,
+                });
+            }
             UiEvent::Delta(text) => {
                 if self
                     .messages
@@ -667,6 +695,7 @@ impl App {
             UiEvent::Finished(result) => {
                 self.busy = false;
                 self.cancel_turn = None;
+                self.approval = None;
                 match result {
                     Ok(true) => {}
                     Ok(false) => self.notice("已停止当前回复。".into()),
@@ -795,6 +824,19 @@ pub fn interactive(
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     agent.set_ui(event_tx.clone());
+    let approval_events = event_tx.clone();
+    agent.set_approval_handler(Arc::new(move |request| {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sent = approval_events
+            .send(UiEvent::Approval(request, sender))
+            .is_ok();
+        Box::pin(async move {
+            if !sent {
+                return runtime::ApprovalDecision::Deny;
+            }
+            receiver.await.unwrap_or(runtime::ApprovalDecision::Deny)
+        })
+    }));
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
@@ -900,6 +942,7 @@ pub fn interactive(
             continue;
         }
         match event::read()? {
+            Event::Paste(_) if app.approval.is_some() => {}
             Event::Paste(text) => {
                 if let Some(form) = &mut app.provider_form {
                     form.fields[form.field].push_str(&text.replace(['\r', '\n'], ""));
@@ -925,6 +968,54 @@ pub fn interactive(
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
                     break;
+                }
+                if let Some(approval) = &mut app.approval {
+                    let choice = match key.code {
+                        KeyCode::Char('1') => Some(runtime::ApprovalDecision::AllowOnce),
+                        KeyCode::Char('2') => Some(runtime::ApprovalDecision::AllowSession),
+                        KeyCode::Char('3') => Some(runtime::ApprovalDecision::Deny),
+                        KeyCode::Up | KeyCode::Left => {
+                            approval.selected = approval.selected.saturating_sub(1);
+                            None
+                        }
+                        KeyCode::Down | KeyCode::Right => {
+                            approval.selected = (approval.selected + 1).min(2);
+                            None
+                        }
+                        KeyCode::PageUp => {
+                            approval.scroll = approval.scroll.saturating_sub(8);
+                            None
+                        }
+                        KeyCode::PageDown => {
+                            approval.scroll = approval.scroll.saturating_add(8);
+                            None
+                        }
+                        KeyCode::Enter => Some(
+                            [
+                                runtime::ApprovalDecision::AllowOnce,
+                                runtime::ApprovalDecision::AllowSession,
+                                runtime::ApprovalDecision::Deny,
+                            ][approval.selected],
+                        ),
+                        KeyCode::Esc => {
+                            app.stop_turn();
+                            app.approval = None;
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    if let Some(choice) = choice {
+                        let size = screen.terminal.size()?;
+                        if choice != runtime::ApprovalDecision::Deny
+                            && (size.width < 44 || size.height < 10)
+                        {
+                            continue;
+                        }
+                        if let Some(prompt) = app.approval.take() {
+                            let _ = prompt.reply.send(choice);
+                        }
+                    }
+                    continue;
                 }
                 if app.help {
                     if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
@@ -1168,7 +1259,8 @@ pub fn interactive(
                 }
             }
             Event::Mouse(mouse)
-                if !app.help
+                if app.approval.is_none()
+                    && !app.help
                     && app.picker.is_none()
                     && app.provider_form.is_none()
                     && app.model_picker.is_none()
@@ -1677,6 +1769,65 @@ fn draw(frame: &mut Frame, app: &mut App) {
             popup,
         );
     }
+    if let Some(approval) = &app.approval {
+        let popup = centered(90, 20, area);
+        frame.render_widget(Clear, popup);
+        if popup.width < 44 || popup.height < 10 {
+            frame.render_widget(
+                Paragraph::new("终端过小，请放大至 44×10 后审批；Esc 停止")
+                    .style(Style::default().bg(popup_bg).fg(popup_fg))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+            return;
+        }
+        let block = Block::default()
+            .title(" 工具操作确认 ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).split(inner);
+        let details = format!(
+            "工具: {}\n工作目录: {}\n参数:\n{}",
+            approval.request.tool,
+            approval.request.cwd.display(),
+            serde_json::to_string_pretty(&approval.request.arguments).unwrap_or_default()
+        );
+        frame.render_widget(
+            Paragraph::new(details)
+                .style(Style::default().bg(popup_bg).fg(popup_fg))
+                .wrap(Wrap { trim: false })
+                .scroll((approval.scroll, 0)),
+            parts[0],
+        );
+        let choices = ["1 仅允许本次", "2 本会话允许完全相同的操作", "3 拒绝"];
+        let mut lines = vec![Line::from(
+            "PgUp/PgDn 查看详情 · ↑↓ 选择 · Enter 确认 · Esc 停止",
+        )];
+        for (index, choice) in choices.iter().enumerate() {
+            lines.push(Line::styled(
+                format!(
+                    "{} {choice}",
+                    if index == approval.selected {
+                        "›"
+                    } else {
+                        " "
+                    }
+                ),
+                if index == approval.selected {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(popup_fg)
+                },
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(popup_bg).fg(popup_fg)),
+            parts[1],
+        );
+    }
 }
 fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
@@ -1734,6 +1885,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1805,6 +1957,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1841,6 +1994,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1873,6 +2027,35 @@ mod tests {
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
         let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
+        let (reply, mut response) = tokio::sync::oneshot::channel();
+        app.receive(UiEvent::Approval(
+            runtime::ApprovalRequest {
+                cwd: PathBuf::from("/project"),
+                tool: "write".into(),
+                arguments: serde_json::json!({"path": "output.txt", "content": "example"}),
+            },
+            reply,
+        ));
+        assert_eq!(app.approval.as_ref().unwrap().selected, 2);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let approval_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(approval_screen.contains("output.txt"));
+        assert!(approval_screen.contains("example"));
+        for (width, height) in [(44, 10), (12, 5)] {
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            small.draw(|f| draw(f, &mut app)).unwrap();
+        }
+        app.approval = None;
+        assert!(matches!(
+            response.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
         for (width, height) in [(30, 12), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|f| draw(f, &mut app)).unwrap();
@@ -1978,6 +2161,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -2020,6 +2204,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -2058,6 +2243,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -2111,6 +2297,7 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);

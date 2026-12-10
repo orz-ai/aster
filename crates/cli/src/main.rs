@@ -45,6 +45,9 @@ struct Cli {
     /// Disable file and shell tools.
     #[arg(long)]
     no_tools: bool,
+    /// Approval policy for write, edit, and shell tools. In non-interactive mode, ask denies them.
+    #[arg(long, global = true, default_value = "ask", value_parser = ["ask", "allow", "deny"])]
+    approval: String,
     /// Enable only the listed tools: read, write, edit, bash.
     #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
     tools: Option<Vec<String>>,
@@ -105,7 +108,8 @@ fn main() -> Result<()> {
                 Arc::new(OpenAiProvider::from_env(cli.model)?)
             };
             let selected_tools = select_tools(cli.tools, cli.no_tools)?;
-            let agent = CodingAgentRunner::new(provider, std::env::current_dir()?, selected_tools);
+            let agent = CodingAgentRunner::new(provider, std::env::current_dir()?, selected_tools)
+                .with_approval_policy(approval_policy(&cli.approval));
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
                 run_id: Uuid::new_v4(),
@@ -190,7 +194,7 @@ fn run_agent(cli: Cli) -> Result<()> {
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let selected_tools = select_tools(cli.tools, cli.no_tools)?;
-    let agent = agent::Agent::new(
+    let mut agent = agent::Agent::new(
         cli.model,
         session,
         (!cli.no_session).then_some(dir),
@@ -198,6 +202,7 @@ fn run_agent(cli: Cli) -> Result<()> {
         cli.mode == "json",
         selected_tools,
     )?;
+    agent.set_approval_policy(approval_policy(&cli.approval));
     if one_shot {
         runtime.block_on(async {
             let mut agent = agent;
@@ -209,6 +214,14 @@ fn run_agent(cli: Cli) -> Result<()> {
             runtime,
             (!prompt.trim().is_empty()).then_some(prompt),
         )
+    }
+}
+
+fn approval_policy(value: &str) -> runtime::ApprovalPolicy {
+    match value {
+        "allow" => runtime::ApprovalPolicy::Allow,
+        "deny" => runtime::ApprovalPolicy::Deny,
+        _ => runtime::ApprovalPolicy::Ask,
     }
 }
 

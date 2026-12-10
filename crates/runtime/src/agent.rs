@@ -1,9 +1,13 @@
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use domain::{
-    AgentEvent, ContentBlock, Message, ModelProvider, ModelRequest, OutputHandler, ToolResult,
+    AgentEvent, ContentBlock, Message, ModelProvider, ModelRequest, OutputHandler, ToolCall,
+    ToolResult,
 };
 use serde_json::Value;
 use storage::session::Session;
@@ -11,6 +15,31 @@ use storage::session::Session;
 use crate::tools;
 
 pub use domain::AgentEventHandler;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    Ask,
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalRequest {
+    pub cwd: PathBuf,
+    pub tool: String,
+    pub arguments: Value,
+}
+
+pub type ApprovalHandler = Arc<
+    dyn Fn(ApprovalRequest) -> Pin<Box<dyn Future<Output = ApprovalDecision> + Send>> + Send + Sync,
+>;
 
 /// Coordinates model requests, tool calls, and session persistence for a conversation.
 pub struct CodingAgent {
@@ -20,6 +49,9 @@ pub struct CodingAgent {
     session_path: Option<PathBuf>,
     selected_tools: Vec<String>,
     on_event: AgentEventHandler,
+    approval_policy: ApprovalPolicy,
+    approval_handler: Option<ApprovalHandler>,
+    approved_operations: HashSet<(String, String)>,
 }
 
 impl CodingAgent {
@@ -37,11 +69,21 @@ impl CodingAgent {
             session_path,
             selected_tools,
             on_event: Arc::new(|_| {}),
+            approval_policy: ApprovalPolicy::Ask,
+            approval_handler: None,
+            approved_operations: HashSet::new(),
         }
     }
 
     pub fn set_event_handler(&mut self, on_event: AgentEventHandler) {
         self.on_event = on_event;
+    }
+    pub fn set_approval_policy(&mut self, policy: ApprovalPolicy) {
+        self.approval_policy = policy;
+        self.approved_operations.clear();
+    }
+    pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
+        self.approval_handler = Some(handler);
     }
     pub fn set_provider(
         &mut self,
@@ -68,6 +110,7 @@ impl CodingAgent {
     pub fn clear(&mut self) {
         self.session = Session::new(self.session.cwd.clone());
         self.session_path = None;
+        self.approved_operations.clear();
     }
 
     pub fn session_dir(&self) -> Option<&Path> {
@@ -82,6 +125,7 @@ impl CodingAgent {
         let session = Session::load(path)?;
         self.session = session;
         self.session_path = Some(path.to_owned());
+        self.approved_operations.clear();
         Ok(())
     }
 
@@ -165,6 +209,37 @@ impl CodingAgent {
         Ok(())
     }
 
+    fn interrupt_pending(
+        &mut self,
+        calls: &[ToolCall],
+        index: usize,
+        executing: bool,
+    ) -> Result<()> {
+        for (offset, pending) in calls[index..].iter().enumerate() {
+            let output = if offset == 0 && executing {
+                "Tool execution was interrupted; its result is unknown."
+            } else {
+                "Tool was not executed because the response was stopped."
+            };
+            if offset == 0 {
+                (self.on_event)(AgentEvent::ToolEnd {
+                    id: pending.id.clone(),
+                    name: pending.name.clone(),
+                    error: true,
+                    output: output.into(),
+                });
+            }
+            self.record_message(Message::ToolResult {
+                result: ToolResult {
+                    call_id: pending.id.clone(),
+                    output: output.into(),
+                    is_error: true,
+                },
+            })?;
+        }
+        Ok(())
+    }
+
     async fn run_turn(&mut self, cancel: &mut tokio::sync::watch::Receiver<bool>) -> Result<bool> {
         for _ in 0..50 {
             if *cancel.borrow() {
@@ -234,28 +309,55 @@ impl CodingAgent {
                 });
                 let result = match serde_json::from_str::<Value>(raw) {
                     Ok(args) if self.selected_tools.iter().any(|tool| tool == name) => {
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_cancel(cancel) => {
-                                for (offset, pending) in calls[index..].iter().enumerate() {
-                                    let output = if offset == 0 {
-                                        "Tool execution was interrupted; its result is unknown."
+                        let needs_approval = matches!(name.as_str(), "write" | "edit" | "bash");
+                        let key = (name.clone(), serde_json::to_string(&args)?);
+                        let approved = if !needs_approval || self.approved_operations.contains(&key)
+                        {
+                            true
+                        } else {
+                            match self.approval_policy {
+                                ApprovalPolicy::Allow => true,
+                                ApprovalPolicy::Deny => false,
+                                ApprovalPolicy::Ask => {
+                                    if let Some(handler) = self.approval_handler.clone() {
+                                        let request = ApprovalRequest {
+                                            cwd: self.session.cwd.clone(),
+                                            tool: name.clone(),
+                                            arguments: args.clone(),
+                                        };
+                                        let decision = tokio::select! {
+                                            biased;
+                                            _ = wait_for_cancel(cancel) => {
+                                                self.interrupt_pending(&calls, index, false)?;
+                                                return Ok(false);
+                                            }
+                                            decision = handler(request) => decision,
+                                        };
+                                        match decision {
+                                            ApprovalDecision::AllowOnce => true,
+                                            ApprovalDecision::AllowSession => {
+                                                self.approved_operations.insert(key);
+                                                true
+                                            }
+                                            ApprovalDecision::Deny => false,
+                                        }
                                     } else {
-                                        "Tool was not executed because the response was stopped."
-                                    };
-                                    if offset == 0 {
-                                        (self.on_event)(AgentEvent::ToolEnd {
-                                            id: pending.id.clone(), name: pending.name.clone(),
-                                            error: true, output: output.into(),
-                                        });
+                                        false
                                     }
-                                    self.record_message(Message::ToolResult { result: ToolResult {
-                                        call_id: pending.id.clone(), output: output.into(), is_error: true,
-                                    }})?;
                                 }
-                                return Ok(false);
                             }
-                            result = tools::execute(&self.session.cwd, name, &args) => result,
+                        };
+                        if !approved {
+                            Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(cancel) => {
+                                    self.interrupt_pending(&calls, index, true)?;
+                                    return Ok(false);
+                                }
+                                result = tools::execute(&self.session.cwd, name, &args) => result,
+                            }
                         }
                     }
                     Ok(_) => Err(anyhow::anyhow!("tool is not enabled: {name}")),
@@ -306,8 +408,238 @@ fn system_prompt(cwd: &Path) -> String {
 mod tests {
     use super::*;
     use domain::{AssistantMessage, BackendError, ModelResponse, ToolCall};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    struct ApprovalTestProvider {
+        calls: Mutex<VecDeque<ToolCall>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ApprovalTestProvider {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _: OutputHandler,
+        ) -> Result<ModelResponse, BackendError> {
+            let content = if matches!(request.messages.last(), Some(Message::User { .. })) {
+                vec![ContentBlock::ToolCall {
+                    call: self.calls.lock().unwrap().pop_front().unwrap(),
+                }]
+            } else {
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }]
+            };
+            Ok(ModelResponse {
+                output: AssistantMessage { content },
+                streamed: false,
+            })
+        }
+    }
+
+    fn approval_call(id: usize, name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call-{id}"),
+            name: name.into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_is_exact_and_reset_with_a_new_session() {
+        let dir = std::env::temp_dir().join(format!("aster-approval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = serde_json::json!({"path":"file.txt","content":"allowed"});
+        let changed = serde_json::json!({"path":"file.txt","content":"changed"});
+        let calls = [
+            original.clone(),
+            original.clone(),
+            original.clone(),
+            changed,
+            original.clone(),
+            original,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, args)| approval_call(i, "write", args))
+        .collect();
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(calls),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        let decisions = Arc::new(Mutex::new(VecDeque::from([
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowSession,
+            ApprovalDecision::Deny,
+            ApprovalDecision::Deny,
+            ApprovalDecision::Deny,
+        ])));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let answers = decisions.clone();
+        let requests = prompts.clone();
+        agent.set_approval_handler(Arc::new(move |request| {
+            requests.lock().unwrap().push(request);
+            let decision = answers.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { decision })
+        }));
+        for _ in 0..4 {
+            agent.turn("test").await.unwrap();
+        }
+        assert_eq!(prompts.lock().unwrap().len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.txt")).unwrap(),
+            "allowed"
+        );
+        assert!(agent.session.messages.iter().any(|m| matches!(m, Message::ToolResult { result } if result.call_id == "call-3" && result.is_error && result.output.contains("denied"))));
+        agent.clear();
+        agent.turn("new session").await.unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 4);
+        let path = dir.join("other.jsonl");
+        Session::new(dir.clone()).create_log(&path).unwrap();
+        agent.switch_session(&path).unwrap();
+        agent.turn("switched session").await.unwrap();
+        assert_eq!(prompts.lock().unwrap().len(), 5);
+        assert_eq!(prompts.lock().unwrap()[0].cwd, dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_policies_deny_or_allow_without_prompting() {
+        let dir = std::env::temp_dir().join(format!("aster-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = serde_json::json!({"path":"new","content":"allowed"});
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(
+                vec![
+                    approval_call(1, "write", args.clone()),
+                    approval_call(2, "write", args),
+                ]
+                .into(),
+            ),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        agent.set_approval_handler(Arc::new(|_| panic!("explicit policy must not prompt")));
+        agent.set_approval_policy(ApprovalPolicy::Deny);
+        agent.turn("denied").await.unwrap();
+        assert!(!dir.join("new").exists());
+        agent.set_approval_policy(ApprovalPolicy::Allow);
+        agent.turn("allowed").await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("new")).unwrap(), "allowed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_defaults_to_deny_without_a_handler() {
+        let dir = std::env::temp_dir().join(format!("aster-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("existing"), "original").unwrap();
+        let calls = vec![
+            approval_call(
+                1,
+                "write",
+                serde_json::json!({"path":"new","content":"bad"}),
+            ),
+            approval_call(
+                2,
+                "edit",
+                serde_json::json!({"path":"existing","old_text":"original","new_text":"bad"}),
+            ),
+            approval_call(
+                3,
+                "bash",
+                serde_json::json!({"command":"echo bad > shell-file"}),
+            ),
+            approval_call(4, "read", serde_json::json!({"path":"existing"})),
+        ]
+        .into();
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(calls),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into(), "edit".into(), "bash".into(), "read".into()],
+        );
+        for _ in 0..4 {
+            agent.turn("test").await.unwrap();
+        }
+        assert!(!dir.join("new").exists());
+        assert!(!dir.join("shell-file").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("existing")).unwrap(),
+            "original"
+        );
+        let results: Vec<_> = agent
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult { result } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert!(results[..3]
+            .iter()
+            .all(|result| result.is_error && result.output.contains("denied")));
+        assert!(!results[3].is_error);
+        assert_eq!(results[3].output, "original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_approval_pending_never_executes() {
+        let dir = std::env::temp_dir().join(format!("aster-pending-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let call = approval_call(
+            1,
+            "write",
+            serde_json::json!({"path":"new","content":"bad"}),
+        );
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(vec![call].into()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let notify = ready.clone();
+        agent.set_approval_handler(Arc::new(move |_| {
+            notify.notify_one();
+            Box::pin(std::future::pending())
+        }));
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let (result, ()) = tokio::join!(agent.turn_cancellable("test", &mut cancel), async {
+            ready.notified().await;
+            sender.send(true).unwrap();
+        });
+        assert!(!result.unwrap());
+        assert!(!dir.join("new").exists());
+        assert!(
+            matches!(agent.session.messages.last(), Some(Message::ToolResult { result }) if result.is_error && result.output.contains("not executed"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     struct CancelTestProvider {
         count: AtomicUsize,
@@ -411,6 +743,7 @@ mod tests {
             None,
             vec!["bash".into()],
         );
+        agent.set_approval_policy(ApprovalPolicy::Allow);
         let (sender, mut cancel) = tokio::sync::watch::channel(false);
         let (result, ()) = tokio::join!(agent.turn_cancellable("first", &mut cancel), async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {

@@ -105,6 +105,12 @@ impl Agent {
         self.inner
             .set_event_handler(terminal_events(false, Some(sender)));
     }
+    pub fn set_approval_policy(&mut self, policy: runtime::ApprovalPolicy) {
+        self.inner.set_approval_policy(policy);
+    }
+    pub fn set_approval_handler(&mut self, handler: runtime::ApprovalHandler) {
+        self.inner.set_approval_handler(handler);
+    }
     pub fn model(&self) -> &str {
         &self.model
     }

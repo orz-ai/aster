@@ -66,7 +66,9 @@ cargo run --locked -p cli -- --mode json "检查这个仓库"
 cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
 ```
 
-Agent 工具以当前用户的权限运行，可以修改文件和执行命令。使用 `--tools read,bash` 限制允许的工具，或使用 `--no-tools` 禁用工具。在提示词中使用 `@path` 可引入 UTF-8 文件。
+Agent 工具以当前用户的权限运行。默认情况下，交互界面会在执行 `write`、`edit` 或 `bash` 前询问：仅允许本次、在当前会话允许完全相同的工具和参数，或拒绝。切换或新建会话会清除会话授权；读取文件无需审批。确认窗口显示工作目录和参数，可使用 PageUp/PageDown 查看长内容，Esc 停止本轮回复。
+
+使用 `--approval deny` 拒绝这些操作，或使用 `--approval allow` 免询问执行。在非交互模式下，默认 `ask` 策略会拒绝需要确认的操作；仅在确实需要无人值守执行时使用 `--approval allow`。审批不是沙箱：获准的命令仍以当前用户权限运行。使用 `--tools read,bash` 限制允许的工具，或使用 `--no-tools` 禁用工具。在提示词中使用 `@path` 可引入 UTF-8 文件。
 
 终端界面中，Enter 发送消息，Shift+Enter 换行；如果终端无法区分 Shift+Enter，可以使用 Ctrl+J 换行。回复过程中按 Esc 可停止当前回复并继续对话；工具已产生的更改不会撤销，子进程或后台进程也可能继续运行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
 

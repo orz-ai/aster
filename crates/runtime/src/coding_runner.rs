@@ -8,7 +8,7 @@ use domain::{
 use serde_json::{json, Value};
 use storage::session::Session;
 
-use crate::CodingAgent;
+use crate::{ApprovalPolicy, CodingAgent};
 
 /// Runs each evaluation in a fresh in-memory conversation. The caller chooses
 /// the working directory and enabled tools, including any filesystem isolation.
@@ -16,6 +16,7 @@ pub struct CodingAgentRunner {
     provider: Arc<dyn ModelProvider>,
     cwd: PathBuf,
     selected_tools: Vec<String>,
+    approval_policy: ApprovalPolicy,
 }
 
 impl CodingAgentRunner {
@@ -28,7 +29,13 @@ impl CodingAgentRunner {
             provider,
             cwd,
             selected_tools,
+            approval_policy: ApprovalPolicy::Ask,
         }
+    }
+
+    pub fn with_approval_policy(mut self, policy: ApprovalPolicy) -> Self {
+        self.approval_policy = policy;
+        self
     }
 
     async fn execute(
@@ -51,6 +58,7 @@ impl CodingAgentRunner {
             self.selected_tools.clone(),
         );
         agent.set_event_handler(on_event);
+        agent.set_approval_policy(self.approval_policy);
         agent
             .turn(&prompt)
             .await
