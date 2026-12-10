@@ -20,7 +20,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame, Terminal,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -1231,7 +1231,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         ]
     } else {
         let chunks = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
@@ -1243,11 +1243,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let muted = Color::Rgb(130, 140, 145);
     let title = Line::from(vec![
         Span::styled(
-            " ✳ aster ",
+            " ✳ ASTER ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  coding agent", Style::default().fg(muted)),
-        Span::raw("    "),
+        Span::styled("  /  对话", Style::default().fg(muted)),
+        Span::raw("   "),
         Span::styled(&app.cwd, Style::default().fg(muted)),
     ]);
     if !home {
@@ -1264,10 +1264,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let mut lines: Vec<Line> = Vec::new();
     for message in &app.messages {
         let (label, color) = match message.role {
-            Role::User => ("› 你", accent),
-            Role::Assistant => ("✳ aster", Color::Cyan),
-            Role::Tool => ("  工具", Color::Yellow),
-            Role::Notice => ("  提示", Color::Red),
+            Role::User => ("●  你", accent),
+            Role::Assistant => ("✳  Aster", Color::Cyan),
+            Role::Tool => ("◇  工具", Color::Yellow),
+            Role::Notice => ("!  提示", Color::Red),
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1280,18 +1280,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
             for line in wrapped(&message.text, width) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
-                    Style::default().fg(if message.role == Role::Tool {
-                        muted
+                    if message.role == Role::Tool {
+                        Style::default().fg(muted)
                     } else {
-                        Color::White
-                    }),
+                        Style::default()
+                    },
                 )));
             }
         }
     }
     if app.busy {
         lines.push(Line::from(Span::styled(
-            "  · 正在处理…",
+            "  ✳ 正在思考…",
             Style::default().fg(accent),
         )));
     }
@@ -1353,16 +1353,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     let input_block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
         .title(if app.busy {
-            " 输入 · 处理中 "
+            " 消息 · 正在处理 "
         } else {
-            " 输入消息 "
+            " 消息 "
         });
     let inner = input_block.inner(layout[2]);
     frame.render_widget(input_block, layout[2]);
     let prompt = if app.input.is_empty() {
-        "描述任务，输入 / 查看命令"
+        "输入消息，或输入 / 查看命令"
     } else {
         &app.input
     };
@@ -1381,11 +1382,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 ),
                 Span::styled(
                     text,
-                    Style::default().fg(if app.input.is_empty() {
-                        muted
+                    if app.input.is_empty() {
+                        Style::default().fg(muted)
                     } else {
-                        Color::White
-                    }),
+                        Style::default()
+                    },
                 ),
             ])
         })
@@ -1409,7 +1410,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
             Span::styled(
-                "  Enter 发送  ·  Shift+Enter 换行  ·  Ctrl+J 备用  ·  滚轮/PgUp/PgDn 滚动  ·  /help 帮助  ·  Ctrl+C 退出",
+                "  Enter 发送  ·  Ctrl+J 换行  ·  滚轮滚动  ·  /help 帮助  ·  Ctrl+C 退出",
                 Style::default().fg(muted),
             ),
         ])),
@@ -1830,6 +1831,15 @@ mod tests {
         assert!(screen.contains("test-model"));
         assert!(screen.contains('你'));
         assert!(screen.contains('好'));
+        let input_cell = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "好")
+            .unwrap();
+        assert_eq!(input_cell.fg, Color::Reset);
+        assert_eq!(input_cell.bg, Color::Reset);
         let rows: Vec<String> = terminal
             .backend()
             .buffer()
@@ -1838,7 +1848,7 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
-        let input_row = rows.iter().position(|row| row.contains('输')).unwrap();
+        let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
         for (width, height) in [(30, 12), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1910,7 +1920,7 @@ mod tests {
             .take(80)
             .map(|cell| cell.symbol())
             .collect();
-        assert!(top.contains("aster"));
+        assert!(top.contains("ASTER"));
         assert!(app.busy);
     }
     #[test]
