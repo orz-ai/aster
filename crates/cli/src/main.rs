@@ -1,6 +1,7 @@
 mod agent;
 mod chatgpt;
 mod markdown;
+mod model_catalog;
 mod providers;
 mod terminal_backend;
 mod tui;

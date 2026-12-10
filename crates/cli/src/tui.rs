@@ -43,7 +43,7 @@ pub enum UiEvent {
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
     ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
-    ModelsRefreshed(Result<(Config, String, bool), String>),
+    ModelsRefreshed(Result<(Config, String), String>),
     Success(String),
     Warning(String),
     Error(String),
@@ -68,7 +68,7 @@ enum Command {
     ReloadConfig,
     ChatgptLogin(Option<String>),
     DeleteChatgpt(String),
-    RefreshModels,
+    RefreshModels(Option<String>),
 }
 
 struct ProviderForm {
@@ -84,15 +84,57 @@ struct ModelPicker {
     items: Vec<(String, Selection)>,
     selected: usize,
     query: String,
+    feedback: Option<String>,
 }
 impl ModelPicker {
     fn filtered(&self) -> Vec<&(String, Selection)> {
         let query = self.query.to_lowercase();
         self.items
             .iter()
-            .filter(|(name, _)| name.to_lowercase().contains(&query))
+            .filter(|(name, selection)| {
+                name.to_lowercase().contains(&query)
+                    || selection.model.to_lowercase().contains(&query)
+                    || selection.provider_id.to_lowercase().contains(&query)
+            })
             .collect()
     }
+}
+
+fn provider_form_models(raw: &str, previous: Option<&Provider>) -> Vec<String> {
+    let supplied: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if supplied.is_empty() {
+        previous.map(|p| p.models.clone()).unwrap_or_default()
+    } else {
+        supplied
+    }
+}
+
+fn model_items(config: &Config) -> Vec<(String, Selection)> {
+    config
+        .providers
+        .iter()
+        .flat_map(|p| {
+            p.models.iter().map(move |m| {
+                let label = p
+                    .model_labels
+                    .get(m)
+                    .filter(|label| *label != m)
+                    .map_or_else(|| m.clone(), |label| format!("{label} ({m})"));
+                (
+                    format!("{} / {}", p.name, label),
+                    Selection {
+                        provider_id: p.id.clone(),
+                        model: m.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 struct SessionItem {
@@ -112,7 +154,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "添加或编辑服务商"),
     ("/providers", "管理服务商"),
     ("/models", "选择模型"),
-    ("/refresh-models", "刷新 ChatGPT 模型列表"),
+    ("/refresh-models", "刷新当前或指定服务商模型"),
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
@@ -377,13 +419,21 @@ impl App {
             id: form.id.clone(),
             name,
             base_url: form.fields[1].trim().trim_end_matches('/').into(),
-            models: form.fields[2]
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            model_labels: Default::default(),
+            models: provider_form_models(
+                &form.fields[2],
+                self.config.providers.iter().find(|p| p.id == form.id),
+            ),
+            model_labels: self
+                .config
+                .providers
+                .iter()
+                .find(|p| {
+                    p.id == form.id
+                        && p.base_url.trim_end_matches('/')
+                            == form.fields[1].trim().trim_end_matches('/')
+                })
+                .map(|p| p.model_labels.clone())
+                .unwrap_or_default(),
             model_context_windows: self
                 .config
                 .providers
@@ -410,6 +460,23 @@ impl App {
             providers::delete_key(&form.id)?;
         }
         self.config = config;
+        Ok(())
+    }
+
+    fn refresh_selected_models(&mut self, sender: &Sender<Command>) -> Result<()> {
+        if self.busy {
+            return Ok(());
+        }
+        let Some(picker) = &mut self.model_picker else {
+            return Ok(());
+        };
+        let provider = picker
+            .filtered()
+            .get(picker.selected)
+            .map(|(_, selection)| selection.provider_id.clone());
+        sender.send(Command::RefreshModels(provider))?;
+        picker.feedback = Some("正在刷新服务商…".into());
+        self.busy = true;
         Ok(())
     }
 
@@ -518,31 +585,25 @@ impl App {
                     },
                 });
             }
-        } else if prompt == "/refresh-models" {
+        } else if prompt == "/refresh-models" || prompt.starts_with("/refresh-models ") {
+            let provider = prompt.strip_prefix("/refresh-models").unwrap_or("").trim();
+            let provider = (!provider.is_empty()).then(|| provider.to_owned());
             self.busy = true;
-            sender.send(Command::RefreshModels)?;
-            self.notice("正在刷新 ChatGPT 模型列表…".into());
+            sender.send(Command::RefreshModels(provider))?;
+            self.notice("正在刷新模型列表…".into());
         } else if prompt == "/models" || prompt == "/model" {
-            let items = self
-                .config
-                .providers
-                .iter()
-                .flat_map(|p| {
-                    p.models.iter().map(move |m| {
-                        (
-                            format!("{} / {}", p.name, p.model_labels.get(m).unwrap_or(m)),
-                            Selection {
-                                provider_id: p.id.clone(),
-                                model: m.clone(),
-                            },
-                        )
-                    })
-                })
-                .collect();
+            let feedback = match Config::load() {
+                Ok(config) => {
+                    self.config = config;
+                    None
+                }
+                Err(error) => Some(format!("读取最新配置失败，显示已有列表: {error:#}")),
+            };
             self.model_picker = Some(ModelPicker {
-                items,
+                items: model_items(&self.config),
                 selected: 0,
                 query: String::new(),
+                feedback,
             });
         } else if prompt == "/providers" {
             let list = self
@@ -695,7 +756,7 @@ impl App {
                                 "ChatGPT 登录成功，当前模型: {model}。输入 /models 可切换。"
                             ));
                         } else if let Some(warning) = warning {
-                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后输入 /refresh-models。"));
+                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后在 /models 中按 Ctrl+R。"));
                         }
                     }
                     Err(error) => self.error(format!("ChatGPT 登录失败: {error}")),
@@ -704,18 +765,34 @@ impl App {
             UiEvent::ModelsRefreshed(result) => {
                 self.busy = false;
                 self.messages.retain(|message| {
-                    !(message.role == Role::Notice && message.text == "正在刷新 ChatGPT 模型列表…")
+                    !(message.role == Role::Notice && message.text == "正在刷新模型列表…")
                 });
                 match result {
-                    Ok((config, message, has_failures)) => {
+                    Ok((config, message)) => {
                         self.config = config;
-                        if has_failures {
-                            self.warning(format!("{message}\n输入 /models 选择模型。"));
-                        } else {
-                            self.success(format!("{message}\n输入 /models 选择模型。"));
+                        if let Some(picker) = &mut self.model_picker {
+                            let selected = picker
+                                .filtered()
+                                .get(picker.selected)
+                                .map(|(_, selection)| selection.clone());
+                            picker.items = model_items(&self.config);
+                            picker.selected = selected
+                                .and_then(|wanted| {
+                                    picker.filtered().iter().position(|(_, s)| *s == wanted)
+                                })
+                                .unwrap_or(0);
+                            picker.feedback = Some(message.clone());
                         }
+                        self.success(format!(
+                            "{message} 手动添加的模型已保留；输入 /models 选择模型。"
+                        ));
                     }
-                    Err(error) => self.error(format!("刷新模型失败: {error}")),
+                    Err(error) => {
+                        if let Some(picker) = &mut self.model_picker {
+                            picker.feedback = Some(format!("刷新失败: {error}"));
+                        }
+                        self.error(format!("刷新模型失败: {error}"));
+                    }
                 }
             }
             UiEvent::Success(text) => self.success(text),
@@ -970,12 +1047,14 @@ pub fn interactive(
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ChatgptLogin(result));
                 }
-                Command::RefreshModels => {
-                    let result = runtime
-                        .block_on(crate::chatgpt::refresh_models())
-                        .and_then(|(message, has_failures)| {
-                            agent.reload_config()?;
-                            Ok((agent.config().clone(), message, has_failures))
+                Command::RefreshModels(requested) => {
+                    let result = agent
+                        .reload_model_catalog()
+                        .and_then(|_| agent.catalog_provider_id(requested.as_deref()))
+                        .and_then(|id| runtime.block_on(crate::model_catalog::refresh(&id)))
+                        .and_then(|(_, message)| {
+                            agent.reload_model_catalog()?;
+                            Ok((agent.config().clone(), message))
                         })
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ModelsRefreshed(result));
@@ -1163,8 +1242,20 @@ pub fn interactive(
                             let mut form = app.provider_form.take().unwrap();
                             match app.save_provider(&form) {
                                 Ok(()) => {
-                                    app.success("服务商已保存。输入 /models 选择模型。".into());
-                                    command_tx.send(Command::ReloadConfig)?;
+                                    let discover =
+                                        !form.fields[2].split(',').any(|m| !m.trim().is_empty());
+                                    if discover {
+                                        app.success(
+                                            "服务商已保存；也可以稍后手动添加模型。".into(),
+                                        );
+                                        app.notice("正在刷新模型列表…".into());
+                                        app.busy = true;
+                                        command_tx
+                                            .send(Command::RefreshModels(Some(form.id.clone())))?;
+                                    } else {
+                                        app.success("服务商已保存。输入 /models 选择模型。".into());
+                                        command_tx.send(Command::ReloadConfig)?;
+                                    }
                                 }
                                 Err(error) => {
                                     form.error = Some(format!("保存失败: {error:#}"));
@@ -1174,6 +1265,13 @@ pub fn interactive(
                         }
                         _ => {}
                     }
+                    continue;
+                }
+                if app.model_picker.is_some()
+                    && matches!(key.code, KeyCode::Char('r' | 'R'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    app.refresh_selected_models(&command_tx)?;
                     continue;
                 }
                 if let Some(picker) = &mut app.model_picker {
@@ -1188,16 +1286,28 @@ pub fn interactive(
                             picker.query.pop();
                             picker.selected = 0;
                         }
-                        KeyCode::Char('D') => {
+                        KeyCode::Char('D') if !app.busy => {
                             let selection = picker
                                 .filtered()
                                 .get(picker.selected)
                                 .map(|item| item.1.clone());
                             if let Some(selection) = selection {
-                                let mut config = app.config.clone();
-                                config.default = Some(selection);
-                                match config.save() {
-                                    Ok(()) => {
+                                let result = (|| -> Result<Config> {
+                                    let _guard = crate::chatgpt::lock("config")?;
+                                    let mut config = Config::load()?;
+                                    if !config
+                                        .resolve(&selection)?
+                                        .models
+                                        .contains(&selection.model)
+                                    {
+                                        anyhow::bail!("模型列表已更改，请重新选择");
+                                    }
+                                    config.default = Some(selection);
+                                    config.save()?;
+                                    Ok(config)
+                                })();
+                                match result {
+                                    Ok(config) => {
                                         app.config = config;
                                         app.success("已设置新会话的默认模型。".into());
                                     }
@@ -1213,7 +1323,7 @@ pub fn interactive(
                             picker.query.push(ch);
                             picker.selected = 0;
                         }
-                        KeyCode::Enter => {
+                        KeyCode::Enter if !app.busy => {
                             let selection = picker
                                 .filtered()
                                 .get(picker.selected)
@@ -1753,7 +1863,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
@@ -1833,7 +1943,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let labels = [
             "服务商名称",
             "Base URL",
-            "模型 ID（逗号分隔）",
+            "模型 ID（可留空，自动获取）",
             "API Key（可留空）",
         ];
         let mut lines = Vec::new();
@@ -1890,14 +2000,19 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let popup = centered(76, 18, area);
         clear_popup(frame, popup);
         let matches = picker.filtered();
-        let visible = popup.height.saturating_sub(5) as usize;
+        let visible = popup.height.saturating_sub(6) as usize;
         let start = picker.selected.saturating_add(1).saturating_sub(visible);
         let mut lines = vec![
             Line::from(format!("搜索: {}", picker.query)),
-            Line::from(""),
+            Line::from(
+                picker
+                    .feedback
+                    .clone()
+                    .unwrap_or_else(|| "Ctrl+R 刷新所选服务商".into()),
+            ),
         ];
         if matches.is_empty() {
-            lines.push(Line::from("没有可选模型；使用 /connect 添加服务商"));
+            lines.push(Line::from("没有匹配模型；可用 Ctrl+R 刷新"));
         }
         for (index, (name, selection)) in matches.iter().enumerate().skip(start).take(visible) {
             let default = if app.config.default.as_ref() == Some(selection) {
@@ -1921,7 +2036,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "输入搜索 · ↑↓ 选择 · Enter 切换 · Shift+D 设为默认 · Esc 取消",
+            "Ctrl+R 刷新 · Enter 切换 · Shift+D 默认 · Esc 取消",
         ));
         frame.render_widget(
             Paragraph::new(lines)
@@ -2030,6 +2145,127 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn blank_model_field_preserves_existing_models_until_discovery_succeeds() {
+        let existing = Provider {
+            id: "p".into(),
+            name: "p".into(),
+            base_url: "https://example.com/v1".into(),
+            models: vec!["manual".into(), "saved".into()],
+            model_labels: Default::default(),
+            model_context_windows: Default::default(),
+            has_key: false,
+            kind: providers::ProviderKind::Custom,
+        };
+        assert_eq!(
+            provider_form_models(" , ", Some(&existing)),
+            vec!["manual", "saved"]
+        );
+        assert!(provider_form_models("", None).is_empty());
+        assert_eq!(
+            provider_form_models("one, two", Some(&existing)),
+            vec!["one", "two"]
+        );
+    }
+
+    #[test]
+    fn model_picker_refresh_targets_selected_provider_and_preserves_selection() {
+        let provider = |id: &str, model: &str| Provider {
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://example.com/v1".into(),
+            models: vec![model.into()],
+            model_labels: Default::default(),
+            model_context_windows: Default::default(),
+            has_key: false,
+            kind: providers::ProviderKind::Custom,
+        };
+        let config = Config {
+            providers: vec![provider("one", "m1"), provider("two", "m2")],
+            default: Some(Selection {
+                provider_id: "one".into(),
+                model: "m1".into(),
+            }),
+        };
+        let mut app = App {
+            model: "one / m1".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: config.clone(),
+            provider_form: None,
+            model_picker: Some(ModelPicker {
+                items: model_items(&config),
+                selected: 1,
+                query: String::new(),
+                feedback: None,
+            }),
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            context_usage: None,
+            approval: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let visible: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(visible.contains("Ctrl+R"));
+        let (sender, receiver) = mpsc::channel();
+        app.refresh_selected_models(&sender).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Command::RefreshModels(Some(id)) if id == "two")
+        );
+        assert!(app.busy);
+        let mut refreshed = config.clone();
+        refreshed.providers[1].models.push("m3".into());
+        app.receive(UiEvent::ModelsRefreshed(Ok((refreshed, "updated".into()))));
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.filtered().len(), 3);
+        assert_eq!(picker.filtered()[picker.selected].1.model, "m2");
+        assert_eq!(app.config.default, config.default);
+        assert_eq!(app.model, "one / m1");
+        assert!(!app.busy);
+        assert_eq!(picker.feedback.as_deref(), Some("updated"));
+        app.config.providers[1]
+            .model_labels
+            .insert("m2".into(), "Friendly name".into());
+        let picker = app.model_picker.as_mut().unwrap();
+        picker.items = model_items(&app.config);
+        picker.query = "m2".into();
+        assert_eq!(picker.filtered().len(), 1);
+        assert!(picker.filtered()[0].0.contains("Friendly name (m2)"));
+        app.receive(UiEvent::ModelsRefreshed(Err("network unavailable".into())));
+        assert_eq!(app.config.providers[1].models, vec!["m2", "m3"]);
+        assert!(app
+            .model_picker
+            .as_ref()
+            .unwrap()
+            .feedback
+            .as_ref()
+            .unwrap()
+            .contains("network unavailable"));
+        app.model_picker = None;
+        app.input = "/refresh-models two".into();
+        app.submit(&sender).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Command::RefreshModels(Some(id)) if id == "two")
+        );
+    }
 
     #[test]
     fn footer_adapts_to_width_and_status_preserves_full_details() {

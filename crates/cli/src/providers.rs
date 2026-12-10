@@ -84,6 +84,32 @@ impl Config {
         }
         Ok(())
     }
+    pub fn catalog_provider_id(
+        &self,
+        active: Option<&Selection>,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        if let Some(name) = requested {
+            let mut found = self
+                .providers
+                .iter()
+                .filter(|p| p.id == name || p.name == name);
+            let provider = found
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("找不到服务商: {name}"))?;
+            if found.next().is_some() {
+                bail!("服务商名称不唯一，请使用服务商 ID");
+            }
+            return Ok(provider.id.clone());
+        }
+        if let Some(selection) = active.or(self.default.as_ref()) {
+            return Ok(selection.provider_id.clone());
+        }
+        if self.providers.len() == 1 {
+            return Ok(self.providers[0].id.clone());
+        }
+        bail!("请先选择模型，或使用 /refresh-models 服务商名称")
+    }
     pub fn context_window(&self, selection: &Selection) -> Option<usize> {
         self.resolve(selection)
             .ok()?
@@ -119,8 +145,8 @@ pub fn validate(provider: &Provider) -> Result<()> {
     {
         bail!("Base URL 必须是 HTTP(S) 地址，且不能包含账号、密码、查询参数或片段");
     }
-    if provider.models.is_empty() || provider.models.iter().any(|m| m.trim().is_empty()) {
-        bail!("至少需要一个模型 ID");
+    if provider.models.iter().any(|m| m.trim().is_empty()) {
+        bail!("模型 ID 不能为空");
     }
     Ok(())
 }

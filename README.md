@@ -41,7 +41,7 @@ Start Aster in an interactive terminal:
 cargo run --locked -p cli --
 ```
 
-Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to select a model. Press `Shift+D` in the model picker to make the selected model the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
+Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
 
 Alternatively, create a Git-ignored `.env` file in the project directory:
 
@@ -90,12 +90,14 @@ The footer adapts to terminal width. Counts are compact estimates (`*` marks the
 | --- | --- |
 | `/connect` | Add or edit a provider, or sign in with ChatGPT on Windows. |
 | `/providers` | List providers; `/providers delete NAME` removes one. |
-| `/models` | Select a model; Shift+D sets the default. |
+| `/models` | Search and select a model; Ctrl+R refreshes its provider and Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
 | `/status` | Show the full model name and context usage details. |
 | `/sessions` or `/resume` | Search and switch sessions. |
 | `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
-| `/refresh-models` | Retry fetching models for an authorized ChatGPT account. |
+| `/refresh-models [provider]` | Refresh the named provider, or the current provider when omitted. |
+
+Model discovery supports ChatGPT authorization and providers exposing an OpenAI-compatible `GET /models` endpoint. Results are merged with the existing list; manual and previously cached models, the current model, and the default are preserved. For custom providers, remove old models by editing the provider with `/connect NAME`; refreshing a ChatGPT account does not delete cached models. Some providers do not expose a compatible listing endpoint or may list models that cannot be used for chat; enter model IDs manually if discovery fails. When using environment variables without a saved provider, first add the provider through `/connect` to use the picker.
 
 Sessions are saved under `.aster/sessions` in the current directory. Use `--continue` to resume the latest session, `--session path/to/session.jsonl` to open a specific session, or `--no-session` for an in-memory session. Older JSON and version 1 JSONL sessions can be read and continued; new typed records are not readable by older Aster versions.
 

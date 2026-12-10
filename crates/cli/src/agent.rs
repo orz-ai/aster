@@ -127,6 +127,20 @@ impl Agent {
     pub fn set_approval_handler(&mut self, handler: runtime::ApprovalHandler) {
         self.inner.set_approval_handler(handler);
     }
+    pub fn catalog_provider_id(&self, requested: Option<&str>) -> Result<String> {
+        self.config
+            .catalog_provider_id(self.selection.as_ref(), requested)
+    }
+    pub fn reload_model_catalog(&mut self) -> Result<()> {
+        self.config = Config::load()?;
+        let metadata = self
+            .selection
+            .as_ref()
+            .and_then(|s| self.config.context_window(s));
+        self.inner
+            .update_model_context_window(self.context_window_override.or(metadata));
+        Ok(())
+    }
     pub fn model(&self) -> &str {
         &self.model
     }

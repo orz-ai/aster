@@ -112,6 +112,10 @@ impl CodingAgent {
         self.last_usage = None;
         self.context_summary = None;
     }
+    /// Update model metadata without discarding the current conversation summary.
+    pub fn update_model_context_window(&mut self, tokens: Option<usize>) {
+        self.context_window = tokens.map(|n| n.max(1024));
+    }
     pub fn set_shell_sandbox(&mut self, sandbox: crate::ShellSandbox) {
         self.shell_sandbox = sandbox;
         self.approved_operations.clear();
@@ -1219,6 +1223,10 @@ mod tests {
             text: "new question".into(),
         });
         assert!(agent.projected_context(&[], &[]) > 1284);
+        agent.context_summary = Some((1, "keep summary".into()));
+        agent.update_model_context_window(Some(128_000));
+        assert_eq!(agent.context_summary.as_ref().unwrap().1, "keep summary");
+        assert!(agent.last_usage.is_some());
         agent.clear();
         assert!(agent.last_usage.is_none());
     }

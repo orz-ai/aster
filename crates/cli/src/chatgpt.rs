@@ -160,7 +160,7 @@ pub fn check_credentials(id: &str) -> Result<()> {
     load_credentials(id).map(|_| ())
 }
 
-fn lock(id: &str) -> Result<std::fs::File> {
+pub(crate) fn lock(id: &str) -> Result<std::fs::File> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("invalid account id");
     }
@@ -535,7 +535,7 @@ pub async fn login(account_id: Option<String>) -> Result<LoginOutcome> {
         previous.is_none(),
     )?;
     drop(_guard);
-    match refresh_account_models(&id).await {
+    match refresh_account_models(&id, true).await {
         Ok(selection) => Ok(LoginOutcome {
             selection: Some(selection),
             warning: None,
@@ -575,21 +575,13 @@ fn persist_authorized(
     Ok(())
 }
 
-async fn refresh_account_models(id: &str) -> Result<Selection> {
+async fn refresh_account_models(id: &str, set_default: bool) -> Result<Selection> {
     let token = access_token(id).await?;
     let models = model_list(&token).await?;
-    let labels = models
-        .iter()
-        .map(|(id, label, _)| (id.clone(), label.clone()))
-        .collect();
-    let windows: Vec<_> = models
-        .iter()
-        .filter_map(|(id, _, window)| window.map(|w| (id.clone(), w)))
-        .collect();
-    let model_ids: Vec<String> = models.into_iter().map(|(id, _, _)| id).collect();
+    let first = models.first().context("该账号没有可用模型")?.0.clone();
     let selection = Selection {
         provider_id: id.to_owned(),
-        model: model_ids[0].clone(),
+        model: first,
     };
     let _guard = lock("config")?;
     let mut config = Config::load()?;
@@ -598,41 +590,29 @@ async fn refresh_account_models(id: &str) -> Result<Selection> {
         .iter_mut()
         .find(|p| p.id == id && p.kind == ProviderKind::Chatgpt)
         .context("ChatGPT 账号不存在")?;
-    provider
-        .model_context_windows
-        .retain(|model, _| model_ids.contains(model));
-    provider.model_context_windows.extend(windows);
-    provider.models = model_ids;
-    provider.model_labels = labels;
-    if config.default.is_none() {
+    merge_account_catalog(provider, models);
+    if set_default && config.default.is_none() {
         config.default = Some(selection.clone());
     }
     config.save()?;
     Ok(selection)
 }
 
-pub async fn refresh_models() -> Result<(String, bool)> {
-    let accounts: Vec<_> = Config::load()?
-        .providers
-        .into_iter()
-        .filter(|p| p.kind == ProviderKind::Chatgpt)
-        .map(|p| (p.id, p.name))
-        .collect();
-    if accounts.is_empty() {
-        bail!("没有已登录的 ChatGPT 账号");
-    }
-    let mut messages = Vec::new();
-    let mut has_failures = false;
-    for (id, name) in accounts {
-        match refresh_account_models(&id).await {
-            Ok(_) => messages.push(format!("{name}: 模型列表已更新")),
-            Err(error) => {
-                has_failures = true;
-                messages.push(format!("{name}: 更新失败: {error:#}"));
-            }
+fn merge_account_catalog(provider: &mut Provider, models: Vec<(String, String, Option<usize>)>) {
+    for (id, label, window) in models {
+        if !provider.models.contains(&id) {
+            provider.models.push(id.clone());
         }
+        if let Some(window) = window {
+            provider.model_context_windows.insert(id.clone(), window);
+        }
+        provider.model_labels.insert(id, label);
     }
-    Ok((messages.join("\n"), has_failures))
+}
+
+pub(crate) async fn refresh_provider_models(id: &str) -> Result<()> {
+    refresh_account_models(id, false).await?;
+    Ok(())
 }
 
 async fn access_token(id: &str) -> Result<String> {
@@ -691,6 +671,31 @@ impl ModelProvider for ChatgptProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn refreshing_account_merges_models_and_keeps_manual_entries() {
+        let mut provider = Provider {
+            id: "account".into(),
+            name: "ChatGPT".into(),
+            base_url: RESOURCE.into(),
+            models: vec!["manual".into(), "existing".into()],
+            model_labels: Default::default(),
+            model_context_windows: [("manual".into(), 8192)].into_iter().collect(),
+            has_key: true,
+            kind: ProviderKind::Chatgpt,
+        };
+        merge_account_catalog(
+            &mut provider,
+            vec![
+                ("existing".into(), "Existing".into(), None),
+                ("new".into(), "New".into(), Some(128_000)),
+            ],
+        );
+        assert_eq!(provider.models, vec!["manual", "existing", "new"]);
+        assert_eq!(provider.model_context_windows["manual"], 8192);
+        assert_eq!(provider.model_context_windows["new"], 128_000);
+        assert_eq!(provider.model_labels["new"], "New");
+    }
+
     #[test]
     fn validates_callback_state_path_and_client_id() {
         assert_eq!(

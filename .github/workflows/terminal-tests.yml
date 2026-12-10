@@ -21,6 +21,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test model request retries
         run: cargo test --locked -p backends
+      - name: Test model discovery
+        run: cargo test --locked -p cli --no-default-features --bin aster model_catalog::tests
+      - name: Test ChatGPT model merging
+        run: cargo test --locked -p cli --no-default-features --bin aster refreshing_account_merges_models_and_keeps_manual_entries
       - name: Test terminal output positioning
         run: cargo test --locked -p cli --no-default-features --bin aster terminal_backend::tests
       - name: Test terminal interface
