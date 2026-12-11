@@ -1,12 +1,6 @@
 <div align="center">
 
-<pre>
-    _    ____ _____ _____ ____
-   / \  / ___|_   _| ____|  _ \
-  / _ \ \___ \ | | |  _| | |_) |
- / ___ \ ___) || | | |___|  _ &lt;
-/_/   \_\____/ |_| |_____|_| \_\
-</pre>
+<img src="aster.webp" alt="Aster 在 Windows、Linux 和 macOS 上的界面" width="100%">
 
 **为终端而生的 Rust AI 编程助手。**
 
@@ -17,7 +11,6 @@
 [快速开始](#快速开始) · [使用方法](#使用方法) · [终端命令](#终端命令) · [开发](#开发)
 
 
-<img src="aster.webp" alt="Aster 在 Windows、Linux 和 macOS 上的界面" width="100%">
 
 </div>
 
