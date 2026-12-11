@@ -196,6 +196,30 @@ pub(crate) async fn execute_cancellable(
     sandbox: ShellSandbox,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<String> {
+    execute_with_timeout(
+        access,
+        cwd,
+        name,
+        args,
+        sandbox,
+        cancel,
+        Duration::from_secs(120),
+    )
+    .await
+}
+
+async fn execute_with_timeout(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    sandbox: ShellSandbox,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    timeout_duration: Duration,
+) -> Result<String> {
+    if *cancel.borrow() {
+        bail!("Tool was not executed because the response was stopped.");
+    }
     match name {
         "read" => access.read(cwd, string(args, "path")?),
         "write" => {
@@ -257,32 +281,181 @@ pub(crate) async fn execute_cancellable(
             let mut guard = ProcessGroupGuard(Some(pid));
             let output = child.wait_with_output();
             tokio::pin!(output);
-            let timeout = tokio::time::sleep(Duration::from_secs(120));
+            let timeout = tokio::time::sleep(timeout_duration);
             tokio::pin!(timeout);
             let stopped = tokio::select! {
                 biased;
-                _ = wait_cancel(cancel) => Some("interrupted"),
-                _ = &mut timeout => Some("timed out after 120 seconds"),
                 result = &mut output => {
                     #[cfg(unix)] { guard.0 = None; }
                     let output = result?; return Ok(format_output(output));
                 }
+                _ = wait_cancel(cancel) => Some("interrupted"),
+                _ = &mut timeout => Some("timed out"),
             };
             let reason = stopped.unwrap();
+            #[cfg(target_os = "linux")]
+            let descendants = tracked_descendants(pid);
             let cleanup = terminate_process_tree(pid).await;
             let reaped = tokio::time::timeout(Duration::from_secs(3), &mut output).await;
             #[cfg(unix)]
             {
                 guard.0 = None;
             }
+            let cleanup_failed = cleanup.is_err() || !matches!(reaped, Ok(Ok(_)));
             let detail = match (cleanup, reaped) {
-                (Ok(()), Ok(Ok(_))) => "process group terminated; detached background processes cannot be verified".to_owned(),
-                (cleanup, reaped) => format!("WARNING: unable to confirm all background tasks stopped (cleanup: {}; wait: {})", cleanup.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()), if matches!(reaped, Ok(Ok(_))) { "ok" } else { "failed or timed out" }),
+                (Ok(()), Ok(Ok(_))) => "tool process exited after cleanup; detached or reparented background tasks cannot be verified".to_owned(),
+                (cleanup, reaped) => format!("WARNING: cleanup failed or process exit could not be confirmed (cleanup: {}; wait: {}); background tasks may still be running", cleanup.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()), match reaped { Ok(Ok(_)) => "exited".to_owned(), Ok(Err(e)) => e.to_string(), Err(_) => "timed out".to_owned() }),
             };
-            bail!("Command {reason} (PID {pid}): {detail}");
+            let mut verification = remaining_processes(pid);
+            #[cfg(target_os = "linux")]
+            {
+                let survivors = surviving_descendants(&descendants);
+                if !survivors.is_empty() {
+                    verification.push_str(&format!(
+                        "; WARNING: tracked descendant PIDs still running: {survivors:?}"
+                    ));
+                }
+            }
+            return Err(CommandStop {
+                cleanup_failed: cleanup_failed || verification.contains("WARNING:"),
+                detail: format!("Command {reason} (root PID {pid}): {detail}; {verification}"),
+            }
+            .into());
         }
         _ => bail!("unknown tool: {name}"),
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct CommandStop {
+    pub cleanup_failed: bool,
+    detail: String,
+}
+impl std::fmt::Display for CommandStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for CommandStop {}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ProcessSnapshot {
+    pid: u32,
+    parent: u32,
+    start: u64,
+    state: char,
+}
+
+#[cfg(target_os = "linux")]
+fn process_snapshot(pid: u32) -> Option<ProcessSnapshot> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<_> = rest.split_whitespace().collect();
+    Some(ProcessSnapshot {
+        pid,
+        state: fields.first()?.chars().next()?,
+        parent: fields.get(1)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn tracked_descendants(root: u32) -> Vec<ProcessSnapshot> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let all: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter_map(process_snapshot)
+        .collect();
+    let mut parents = std::collections::HashSet::from([root]);
+    let mut found = Vec::new();
+    loop {
+        let mut changed = false;
+        for process in &all {
+            if parents.contains(&process.parent) && parents.insert(process.pid) {
+                found.push(*process);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn surviving_descendants(tracked: &[ProcessSnapshot]) -> Vec<u32> {
+    let mut survivors: Vec<_> = tracked
+        .iter()
+        .filter_map(|old| {
+            let now = process_snapshot(old.pid)?;
+            (now.start == old.start && now.state != 'Z' && now.state != 'X').then_some(now.pid)
+        })
+        .collect();
+    survivors.sort_unstable();
+    survivors
+}
+
+// The root PID identifies the original Unix process group. This check can
+// report members of that group, but cannot find children which detached and
+// were reparented before cancellation.
+#[cfg(target_os = "linux")]
+fn remaining_processes(group: u32) -> String {
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(error) => return format!("unable to inspect process group {group}: {error}"),
+    };
+    let mut members = Vec::new();
+    let mut inaccessible = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            inaccessible = true;
+            continue;
+        };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                inaccessible = true;
+                continue;
+            }
+        };
+        // comm may contain spaces or parentheses: split only after its last ')'.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            inaccessible = true;
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let (Some(state), Some(_parent), Some(pgrp)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            inaccessible = true;
+            continue;
+        };
+        if pgrp.parse::<u32>().ok() == Some(group) && state != "Z" && state != "X" {
+            members.push(pid);
+        }
+    }
+    members.sort_unstable();
+    if !members.is_empty() {
+        format!("WARNING: process group {group} still has running PIDs {members:?}")
+    } else if inaccessible {
+        format!("unable to fully inspect process group {group}; some process information was inaccessible")
+    } else {
+        format!("no running members observed in process group {group}")
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remaining_processes(pid: u32) -> String {
+    format!("background task status could not be independently verified (root PID {pid})")
 }
 
 #[cfg(unix)]
@@ -326,13 +499,16 @@ async fn terminate_process_tree(pid: u32) -> Result<()> {
 
 #[cfg(windows)]
 async fn terminate_process_tree(pid: u32) -> Result<()> {
-    let status = tokio::process::Command::new("taskkill.exe")
+    let mut command = tokio::process::Command::new("taskkill.exe");
+    command
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(3), command.status())
         .await
+        .context("taskkill timed out")?
         .context("could not run taskkill")?;
     if status.success() {
         Ok(())
@@ -424,6 +600,134 @@ mod tests {
         .unwrap();
         assert!(allowed.starts_with("exit code: 0"), "{allowed}");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn stopped_command(timeout: Duration, cancel_after_start: bool) {
+        let dir = std::env::temp_dir().join(format!("aster-process-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        // Both child and grandchild remain in the shell's process group.
+        let args = json!({"command": "( (sleep 2; echo survived > survived) & echo ready > ready; wait ) & wait"});
+        let (result, ()) = tokio::join!(
+            execute_with_timeout(
+                &access,
+                &dir,
+                "bash",
+                &args,
+                ShellSandbox::Off,
+                &mut cancel,
+                timeout
+            ),
+            async {
+                if cancel_after_start {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !dir.join("ready").exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    sender.send(true).unwrap();
+                }
+            }
+        );
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains(if cancel_after_start {
+                "interrupted"
+            } else {
+                "timed out"
+            }),
+            "{message}"
+        );
+        assert!(message.contains("root PID"), "{message}");
+        assert!(message.contains("cannot be verified"), "{message}");
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert!(!dir.join("survived").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_stops_nested_processes() {
+        stopped_command(Duration::from_secs(5), true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_stops_nested_processes() {
+        stopped_command(Duration::from_millis(200), false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_descendant_is_reported_with_pid() {
+        let dir = std::env::temp_dir().join(format!("aster-detached-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let args = json!({"command": "setsid sh -c 'sleep 3' </dev/null >/dev/null 2>&1 & echo $! > ready; wait"});
+        let (sender, mut cancel) = tokio::sync::watch::channel(false);
+        let (result, ()) = tokio::join!(
+            execute_with_timeout(
+                &access,
+                &dir,
+                "bash",
+                &args,
+                ShellSandbox::Off,
+                &mut cancel,
+                Duration::from_secs(10)
+            ),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !dir.join("ready").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                sender.send(true).unwrap();
+            }
+        );
+        let pid: u32 = std::fs::read_to_string(dir.join("ready"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let message = format!("{:#}", result.unwrap_err());
+        // Always clean up the deliberately detached process even if an assertion fails.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        assert!(
+            message.contains("tracked descendant PIDs still running"),
+            "{message}"
+        );
+        assert!(message.contains(&pid.to_string()), "{message}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_tool_does_not_modify_files() {
+        let dir =
+            std::env::temp_dir().join(format!("aster-cancelled-write-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let (_sender, mut cancel) = tokio::sync::watch::channel(true);
+        let result = execute_cancellable(
+            &access,
+            &dir,
+            "write",
+            &json!({"path": "file", "content": "text"}),
+            ShellSandbox::Off,
+            &mut cancel,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("not executed"));
+        assert!(!dir.join("file").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

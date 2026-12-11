@@ -7,11 +7,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    ModelStopped,
+    ToolStopped,
+    CleanupFailed,
+    ToolResultUnknown,
+    ToolNotExecuted,
+    ToolCompleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRecord {
+    pub after_message: usize,
+    pub kind: StopKind,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
     pub cwd: PathBuf,
     pub messages: Vec<Message>,
+    #[serde(default)]
+    pub stops: Vec<StopRecord>,
     #[serde(default)]
     pub model_selection: Option<Value>,
 }
@@ -22,6 +42,7 @@ impl Session {
             id: Uuid::new_v4(),
             cwd,
             messages: Vec::new(),
+            stops: Vec::new(),
             model_selection: None,
         }
     }
@@ -42,6 +63,9 @@ impl Session {
                 id: serde_json::from_value(value["id"].clone())?,
                 cwd: serde_json::from_value(value["cwd"].clone())?,
                 messages,
+                stops: serde_json::from_value(
+                    value.get("stops").cloned().unwrap_or_else(|| json!([])),
+                )?,
                 model_selection: value
                     .get("model_selection")
                     .filter(|v| !v.is_null())
@@ -61,6 +85,7 @@ impl Session {
             id: serde_json::from_value(header["id"].clone())?,
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
+            stops: Vec::new(),
             model_selection: None,
         };
         for line in lines {
@@ -80,6 +105,11 @@ impl Session {
                         .context("session message missing payload")?
                         .clone(),
                 )?);
+            }
+            if record["type"] == "stop" {
+                session
+                    .stops
+                    .push(serde_json::from_value(record["stop"].clone())?);
             }
             if record["type"] == "model_selection" {
                 session.model_selection = record.get("selection").cloned();
@@ -110,6 +140,9 @@ impl Session {
                 &json!({"type":"typed_message", "message":message}),
             )?;
         }
+        for stop in &self.stops {
+            write_record(&mut file, &json!({"type":"stop", "stop":stop}))?;
+        }
         if let Some(selection) = &self.model_selection {
             write_record(
                 &mut file,
@@ -128,6 +161,11 @@ impl Session {
             &mut file,
             &json!({"type":"typed_message", "message":message}),
         )
+    }
+
+    pub fn append_stop(path: &Path, stop: &StopRecord) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(&mut file, &json!({"type":"stop", "stop":stop}))
     }
 
     pub fn append_selection(path: &Path, selection: &Value) -> Result<()> {

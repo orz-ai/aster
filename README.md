@@ -1,20 +1,47 @@
-# Aster
+<div align="center">
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+<pre>
+    _    ____ _____ _____ ____
+   / \  / ___|_   _| ____|  _ \
+  / _ \ \___ \ | | |  _| | |_) |
+ / ___ \ ___) || | | |___|  _ &lt;
+/_/   \_\____/ |_| |_____|_| \_\
+</pre>
 
-Aster is a Rust workspace for a local AI coding assistant. It combines a terminal interface, an agent runtime, OpenAI-compatible model providers, and persistent conversation sessions.
+**A terminal-first AI coding assistant, built with Rust.**
 
-> Aster is under development. The terminal workflow is implemented; the GPUI desktop application is currently an empty scaffold.
+[![Release](https://img.shields.io/github/v/release/orz-ai/aster?style=flat-square&label=release&color=3b82f6)](https://github.com/orz-ai/aster/releases) [![Tests](https://img.shields.io/github/actions/workflow/status/orz-ai/aster/terminal-tests.yml?branch=main&style=flat-square&label=tests)](https://github.com/orz-ai/aster/actions/workflows/terminal-tests.yml) [![Stars](https://img.shields.io/github/stars/orz-ai/aster?style=flat-square&label=stars&color=7c83fd)](https://github.com/orz-ai/aster/stargazers) [![Downloads](https://img.shields.io/github/downloads/orz-ai/aster/total?style=flat-square&label=downloads&color=14b8a6)](https://github.com/orz-ai/aster/releases) [![Rust](https://img.shields.io/badge/rust-stable-1f2937?style=flat-square)](https://www.rust-lang.org/)
 
-## Features
+[English](README.md)  /  [简体中文](README.zh-CN.md)
 
-- Interactive terminal interface with streamed responses, Markdown rendering, and session management.
-- OpenAI Chat Completions-compatible providers, configurable models, and an optional Windows ChatGPT sign-in flow.
-- File and shell tools (`read`, `write`, `edit`, and `bash`), with per-invocation tool selection.
-- One-shot and JSON output modes for scripts, plus a built-in smoke case.
-- JSONL conversation storage and a runtime for agent execution and evaluation.
+[Get started](#getting-started) · [Usage](#usage) · [Commands](#terminal-commands) · [Development](#development)
+
+</div>
+
+---
+
+Aster brings model conversations, workspace tools, and persistent sessions into one terminal workflow. Connect an OpenAI-compatible provider, inspect your project, and keep control over changes as you work.
+
+> **Project status:** The terminal workflow is implemented and under active development. The GPUI desktop application is currently an empty scaffold.
+
+## At a glance
+
+| | |
+| --- | --- |
+| **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and an optional Linux shell sandbox. |
+| **[03] Keep the thread**<br>Persistent sessions, context usage estimates, and conversation compaction. | **[04] Bring your model**<br>OpenAI-compatible providers, model discovery, and Windows ChatGPT sign-in. |
+
+```text
+  YOUR TASK  -->  ASTER  -->  READ / EDIT / RUN
+                    |                |
+                 SESSION       APPROVE CHANGES
+```
+
+File writes, edits, and shell commands require approval by default in interactive mode. See [safety and permissions](#safety-and-permissions) for the exact scope.
 
 ## Getting started
+
+[Download a release package](https://github.com/orz-ai/aster/releases/latest), or build from source below.
 
 ### Prerequisites
 
@@ -43,6 +70,9 @@ cargo run --locked -p cli --
 
 Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
 
+<details>
+<summary><strong>Configure with environment variables</strong></summary>
+
 Alternatively, create a Git-ignored `.env` file in the project directory:
 
 ```dotenv
@@ -52,6 +82,8 @@ OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
 `OPENAI_BASE_URL` is optional and defaults to the OpenAI API. Environment variables provide the fallback when no saved provider is selected. An explicit `--model` overrides the model for that invocation; otherwise a resumed session's selection takes precedence over the saved default and environment variables.
+
+</details>
 
 Provider settings are stored in `~/.aster/providers.json`; set `ASTER_HOME` to use another directory. Credentials are stored separately in the system credential store when available. On Unix, if that store is unavailable, credentials are saved as **plaintext** files in the `credentials` subdirectory, with directory permissions `0700` and file permissions `0600`. Keep this directory private and do not commit or share it. Session logs record provider and model IDs, not API keys.
 
@@ -65,6 +97,13 @@ git diff | cargo run --locked -p cli -- --print "Review this change"
 cargo run --locked -p cli -- --mode json "Inspect this repository"
 cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 ```
+
+## Safety and permissions
+
+Interactive writes, edits, and shell commands require approval by default. The optional Linux sandbox has separate filesystem and network limits.
+
+<details>
+<summary><strong>Approval policies and file access</strong></summary>
 
 The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, or deny. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
 
@@ -82,6 +121,10 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools and project instructions read by the agent; they do not constrain explicitly supplied `@path` input, session storage, or approved shell commands. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
 
+</details>
+
+## Terminal commands
+
 In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Press Esc while a response is running to stop it and continue the conversation; already executed tool effects remain, and detached or child processes may continue running. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
 
 The footer adapts to terminal width. Counts are compact estimates (`*` marks the fallback threshold and `+` indicates compaction); use `/status` for exact displayed values and the full model name.
@@ -97,15 +140,28 @@ The footer adapts to terminal width. Counts are compact estimates (`*` marks the
 | `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
 | `/refresh-models [provider]` | Refresh the named provider, or the current provider when omitted. |
 
+<details>
+<summary><strong>Model discovery and session storage</strong></summary>
+
 Model discovery supports ChatGPT authorization and providers exposing an OpenAI-compatible `GET /models` endpoint. Results are merged with the existing list; manual and previously cached models, the current model, and the default are preserved. For custom providers, remove old models by editing the provider with `/connect NAME`; refreshing a ChatGPT account does not delete cached models. Some providers do not expose a compatible listing endpoint or may list models that cannot be used for chat; enter model IDs manually if discovery fails. When using environment variables without a saved provider, first add the provider through `/connect` to use the picker.
 
 Sessions are saved under `.aster/sessions` in the current directory. Use `--continue` to resume the latest session, `--session path/to/session.jsonl` to open a specific session, or `--no-session` for an in-memory session. Older JSON and version 1 JSONL sessions can be read and continued; new typed records are not readable by older Aster versions.
 
 In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
 
+</details>
+
+<details>
+<summary><strong>Network errors and retries</strong></summary>
+
 ### Network retries
 
 Model requests distinguish authentication failures, rate limits, timeouts, connection errors, and server errors. Before a response starts, Aster retries timeouts, connection failures, HTTP 408/429 and 500/502/503/504 up to twice with exponential backoff. It respects `Retry-After`; if the requested wait exceeds 30 seconds, it reports the error instead of retrying early. Authentication and certificate errors are not retried. Once a response begins, failures are reported without replaying the request, avoiding duplicate streamed text or tool calls. Esc can cancel a request or a retry wait. A retry may still incur provider charges if the earlier request was processed before the connection failed.
+
+</details>
+
+<details>
+<summary><strong>Context usage and compaction</strong></summary>
 
 ### Long conversations
 
@@ -114,6 +170,11 @@ The status line distinguishes estimated current context from the input and outpu
 Aster uses the context window supplied by model metadata when available. `--context-window 128000` overrides it. When neither is available, Aster uses 32,768 tokens as a **conservative compaction threshold**, not as a claim about the model's real limit, and labels it in the status line. The configured or fallback threshold triggers compaction at 75% of its value. A model with a smaller actual window may still reject a request before that point.
 
 If a provider returns a recognized structured context-window overflow error before streaming output, Aster attempts to summarize older complete turns and retries once. If there are no eligible turns, summarization fails, or the provider uses an unrecognized error format, the request fails and the full session remains available. Compaction preserves the first user message and recent complete turns but summaries can omit details; it also incurs an extra model request. Model windows obtained from the ChatGPT model list are stored per model; for other providers, set the override to the documented limit.
+
+</details>
+
+<details>
+<summary><strong>Linux shell sandbox</strong></summary>
 
 ### Shell sandbox
 
@@ -127,6 +188,8 @@ aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
 The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read roots and read and write the write roots (writable directories cannot be made write-only). The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories.
 
 Disabling networking uses a Linux network namespace and blocks direct host IP networking. Unix sockets in an authorized directory can still connect to host services and provide indirect network access, so this is not a complete network firewall. Take care with hard links, sensitive files inside authorized roots, and concurrent root replacement. This is not a container or VM security boundary. It requires `/usr/bin/bwrap`, kernel namespace support, and sufficient permissions; commands fail without an unsandboxed fallback when unavailable. Restricted mode is not yet supported on macOS or Windows.
+
+</details>
 
 ## Development
 
@@ -157,4 +220,4 @@ The workspace is organized into six crates:
 | `ui` | GPUI desktop scaffold. |
 | `cli` | Terminal interface and command-line entry point. |
 
-Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Retry, batch scheduling, and SQLite are not yet implemented.
+Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.

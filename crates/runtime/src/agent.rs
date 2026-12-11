@@ -10,7 +10,7 @@ use domain::{
     ToolResult,
 };
 use serde_json::Value;
-use storage::session::Session;
+use storage::session::{Session, StopKind, StopRecord};
 
 use crate::tools;
 use crate::FileAccess;
@@ -205,6 +205,7 @@ impl CodingAgent {
                 _ => {}
             }
         }
+        let had_pending = !pending.is_empty();
         for id in pending {
             self.record_message(Message::ToolResult {
                 result: ToolResult {
@@ -213,6 +214,12 @@ impl CodingAgent {
                     is_error: true,
                 },
             })?;
+        }
+        if had_pending {
+            self.record_stop(
+                StopKind::ToolResultUnknown,
+                "Session recovered with an unfinished tool call; its result is unknown.",
+            )?;
         }
         self.record_message(Message::User {
             text: prompt.into(),
@@ -247,6 +254,24 @@ impl CodingAgent {
             )?;
         }
         self.session.messages.push(message);
+        Ok(())
+    }
+
+    fn record_stop(&mut self, kind: StopKind, detail: &str) -> Result<()> {
+        let stop = StopRecord {
+            after_message: self.session.messages.len(),
+            kind,
+            detail: detail.into(),
+        };
+        if self.session_dir.is_some() {
+            Session::append_stop(
+                self.session_path
+                    .as_deref()
+                    .context("session log is not initialized")?,
+                &stop,
+            )?;
+        }
+        self.session.stops.push(stop);
         Ok(())
     }
 
@@ -394,6 +419,10 @@ impl CodingAgent {
         let mut overflow_recovered = false;
         for _ in 0..50 {
             if *cancel.borrow() {
+                self.record_stop(
+                    StopKind::ModelStopped,
+                    "Model response stopped before the next request.",
+                )?;
                 return Ok(false);
             }
             let definitions: Vec<_> = tools::definitions()
@@ -402,7 +431,13 @@ impl CodingAgent {
                 .collect();
             let messages = match self.context_messages(&definitions, cancel, false).await? {
                 Some(messages) => messages,
-                None => return Ok(false),
+                None => {
+                    self.record_stop(
+                        StopKind::ModelStopped,
+                        "Model context preparation was stopped.",
+                    )?;
+                    return Ok(false);
+                }
             };
             let event_handler = self.on_event.clone();
             let partial = Arc::new(Mutex::new(String::new()));
@@ -418,6 +453,7 @@ impl CodingAgent {
                     if !text.is_empty() {
                         self.record_message(Message::Assistant { content: vec![ContentBlock::Text { text }] })?;
                     }
+                    self.record_stop(StopKind::ModelStopped, "Model response was stopped.")?;
                     return Ok(false);
                 }
                 response = self.provider.complete(
@@ -442,6 +478,10 @@ impl CodingAgent {
                         .await?
                         .is_none()
                     {
+                        self.record_stop(
+                            StopKind::ModelStopped,
+                            "Model context preparation was stopped.",
+                        )?;
                         return Ok(false);
                     }
                     if self.context_summary.as_ref().map(|(cut, _)| *cut) == previous {
@@ -523,6 +563,7 @@ impl CodingAgent {
                                                 biased;
                                                 _ = wait_for_cancel(cancel) => {
                                                     self.interrupt_pending(&calls, index, false, None)?;
+                                                    self.record_stop(StopKind::ToolNotExecuted, "Stopped while awaiting tool approval; tool was not executed.")?;
                                                     return Ok(false);
                                                 }
                                                 decision = handler(request) => decision,
@@ -554,8 +595,58 @@ impl CodingAgent {
                                 )
                                 .await;
                                 if *cancel.borrow() {
-                                    let detail = result.as_ref().err().map(|e| format!("{e:#}"));
-                                    self.interrupt_pending(&calls, index, true, detail.as_deref())?;
+                                    match result {
+                                        Ok(output) => {
+                                            (self.on_event)(AgentEvent::ToolEnd {
+                                                id: id.clone(),
+                                                name: name.clone(),
+                                                error: false,
+                                                output: output.clone(),
+                                            });
+                                            self.record_message(Message::ToolResult {
+                                                result: ToolResult {
+                                                    call_id: id.clone(),
+                                                    output,
+                                                    is_error: false,
+                                                },
+                                            })?;
+                                            self.record_stop(
+                                                StopKind::ToolCompleted,
+                                                "Tool completed before cancellation was received.",
+                                            )?;
+                                            if index + 1 < calls.len() {
+                                                self.interrupt_pending(
+                                                    &calls,
+                                                    index + 1,
+                                                    false,
+                                                    None,
+                                                )?;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let detail = format!("{error:#}");
+                                            let kind = if let Some(stop) =
+                                                error.downcast_ref::<tools::CommandStop>()
+                                            {
+                                                if stop.cleanup_failed {
+                                                    StopKind::CleanupFailed
+                                                } else {
+                                                    StopKind::ToolStopped
+                                                }
+                                            } else if detail.contains("not executed") {
+                                                StopKind::ToolNotExecuted
+                                            } else {
+                                                StopKind::ToolCompleted
+                                            };
+                                            self.interrupt_pending(
+                                                &calls,
+                                                index,
+                                                true,
+                                                Some(&detail),
+                                            )?;
+                                            self.record_stop(kind, &detail)?;
+                                        }
+                                    }
                                     return Ok(false);
                                 }
                                 result
@@ -565,6 +656,18 @@ impl CodingAgent {
                     Ok(_) => Err(anyhow::anyhow!("tool is not enabled: {name}")),
                     Err(error) => Err(error.into()),
                 };
+                let stop = result.as_ref().err().and_then(|error| {
+                    error.downcast_ref::<tools::CommandStop>().map(|stop| {
+                        (
+                            if stop.cleanup_failed {
+                                StopKind::CleanupFailed
+                            } else {
+                                StopKind::ToolStopped
+                            },
+                            format!("{error:#}"),
+                        )
+                    })
+                });
                 let error = result.is_err();
                 let output = result.unwrap_or_else(|error| format!("Error: {error:#}"));
                 (self.on_event)(AgentEvent::ToolEnd {
@@ -580,6 +683,9 @@ impl CodingAgent {
                         is_error: error,
                     },
                 })?;
+                if let Some((kind, detail)) = stop {
+                    self.record_stop(kind, &detail)?;
+                }
             }
         }
         bail!("tool call limit reached (50 model requests)")
@@ -984,10 +1090,10 @@ mod tests {
             matches!(agent.session.messages.last(), Some(Message::Assistant { content }) if matches!(&content[..], [ContentBlock::Text { text }] if text == "部分回复"))
         );
         let path = agent.session_path().unwrap().to_owned();
-        assert_eq!(
-            Session::load(&path).unwrap().messages,
-            agent.session.messages
-        );
+        let restored = Session::load(&path).unwrap();
+        assert_eq!(restored.stops, agent.session.stops);
+        assert_eq!(restored.stops.last().unwrap().kind, StopKind::ModelStopped);
+        assert_eq!(restored.messages, agent.session.messages);
         agent.turn("next").await.unwrap();
         assert!(
             matches!(agent.session.messages.last(), Some(Message::Assistant { content }) if matches!(&content[..], [ContentBlock::Text { text }] if text == "继续完成"))
@@ -1035,6 +1141,9 @@ mod tests {
             matches!(agent.session.messages.last(), Some(Message::ToolResult { result }) if result.is_error && result.output.contains("interrupted"))
         );
         let path = agent.session_path().unwrap().to_owned();
+        let restored = Session::load(&path).unwrap();
+        assert_eq!(restored.stops, agent.session.stops);
+        assert_eq!(restored.stops.last().unwrap().kind, StopKind::ToolStopped);
         agent.turn("next").await.unwrap();
         assert_eq!(
             Session::load(&path).unwrap().messages,
@@ -1425,7 +1534,12 @@ mod tests {
                 text: "continue".into()
             }
         );
-        assert_eq!(Session::load(&path).unwrap().messages.len(), 5);
+        let restored = Session::load(&path).unwrap();
+        assert_eq!(restored.messages.len(), 5);
+        assert_eq!(
+            restored.stops.last().unwrap().kind,
+            StopKind::ToolResultUnknown
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

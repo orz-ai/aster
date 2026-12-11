@@ -859,7 +859,14 @@ impl App {
 
 fn session_messages(session: &storage::session::Session) -> Vec<Message> {
     let mut messages = Vec::new();
-    for item in &session.messages {
+    for (index, item) in session.messages.iter().enumerate() {
+        for stop in session
+            .stops
+            .iter()
+            .filter(|stop| stop.after_message == index)
+        {
+            messages.push(stop_message(stop));
+        }
         match item {
             domain::Message::User { text } => messages.push(Message {
                 role: Role::User,
@@ -895,7 +902,30 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
             _ => {}
         }
     }
+    for stop in session
+        .stops
+        .iter()
+        .filter(|stop| stop.after_message >= session.messages.len())
+    {
+        messages.push(stop_message(stop));
+    }
     messages
+}
+
+fn stop_message(stop: &storage::session::StopRecord) -> Message {
+    use storage::session::StopKind;
+    let (role, label) = match stop.kind {
+        StopKind::ModelStopped => (Role::Notice, "模型输出已停止"),
+        StopKind::ToolStopped => (Role::Notice, "工具执行已停止，后台任务状态请查看详情"),
+        StopKind::CleanupFailed => (Role::Warning, "工具清理失败或无法确认"),
+        StopKind::ToolResultUnknown => (Role::Warning, "工具结果未知"),
+        StopKind::ToolNotExecuted => (Role::Notice, "工具未执行"),
+        StopKind::ToolCompleted => (Role::Notice, "工具已完成"),
+    };
+    Message {
+        role,
+        text: format!("{label}：{}", stop.detail),
+    }
 }
 
 struct Screen {
@@ -2444,6 +2474,28 @@ mod tests {
             .collect();
         assert!(!screen.contains("secret-api-key"));
         assert!(screen.contains("●●●"));
+    }
+
+    #[test]
+    fn restores_interruption_status_in_conversation_order() {
+        let mut session = storage::session::Session::new(std::env::temp_dir());
+        session.messages.push(domain::Message::User {
+            text: "first".into(),
+        });
+        session.messages.push(domain::Message::User {
+            text: "next".into(),
+        });
+        session.stops.push(storage::session::StopRecord {
+            after_message: 1,
+            kind: storage::session::StopKind::CleanupFailed,
+            detail: "PID 123".into(),
+        });
+        let messages = session_messages(&session);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].text, "first");
+        assert!(messages[1].role == Role::Warning);
+        assert!(messages[1].text.contains("PID 123"));
+        assert_eq!(messages[2].text, "next");
     }
 
     #[test]
