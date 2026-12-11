@@ -1,20 +1,47 @@
-# Aster
+<div align="center">
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+<pre>
+    _    ____ _____ _____ ____
+   / \  / ___|_   _| ____|  _ \
+  / _ \ \___ \ | | |  _| | |_) |
+ / ___ \ ___) || | | |___|  _ &lt;
+/_/   \_\____/ |_| |_____|_| \_\
+</pre>
 
-Aster 是一个用于构建本地 AI 编程助手的 Rust 工作区，包含终端界面、Agent 运行时、OpenAI 兼容模型供应商和持久化会话。
+**为终端而生的 Rust AI 编程助手。**
 
-> Aster 仍在开发中。终端工作流已实现；GPUI 桌面应用目前仅为空白骨架。
+[![Release](https://img.shields.io/github/v/release/orz-ai/aster?style=flat-square&label=release&color=3b82f6)](https://github.com/orz-ai/aster/releases) [![Tests](https://img.shields.io/github/actions/workflow/status/orz-ai/aster/terminal-tests.yml?branch=main&style=flat-square&label=tests)](https://github.com/orz-ai/aster/actions/workflows/terminal-tests.yml) [![Stars](https://img.shields.io/github/stars/orz-ai/aster?style=flat-square&label=stars&color=7c83fd)](https://github.com/orz-ai/aster/stargazers) [![Downloads](https://img.shields.io/github/downloads/orz-ai/aster/total?style=flat-square&label=downloads&color=14b8a6)](https://github.com/orz-ai/aster/releases) [![Rust](https://img.shields.io/badge/rust-stable-1f2937?style=flat-square)](https://www.rust-lang.org/)
 
-## 功能
+[English](README.md)  /  [简体中文](README.zh-CN.md)
 
-- 交互式终端界面，支持流式响应、Markdown 渲染和会话管理。
-- 支持兼容 OpenAI Chat Completions 的供应商和模型配置，Windows 上可选择通过 ChatGPT 登录。
-- 提供文件与命令行工具（`read`、`write`、`edit`、`bash`），可按次指定允许使用的工具。
-- 支持单次提问和 JSON 输出，内置 smoke 测试用例。
-- 使用 JSONL 保存对话，并提供 Agent 执行和评估运行时。
+[快速开始](#快速开始) · [使用方法](#使用方法) · [终端命令](#终端命令) · [开发](#开发)
+
+</div>
+
+---
+
+在终端里连接模型、探索项目并处理任务。Aster 将对话、工作区工具和持久化会话放在一起，让你在开发过程中掌握操作的主动权。
+
+> **项目状态：**终端工作流已实现，项目仍在开发中；GPUI 桌面应用目前仅为空白骨架。
+
+## 一览
+
+| | |
+| --- | --- |
+| **[01] 面向工作区**<br>流式回复、Markdown、文件工具与命令执行。 | **[02] 操作可控**<br>工具确认、可配置文件权限，以及可选的 Linux 命令沙箱。 |
+| **[03] 延续上下文**<br>持久化会话、上下文用量估算与对话压缩。 | **[04] 连接你的模型**<br>OpenAI 兼容供应商、模型发现和 Windows ChatGPT 登录。 |
+
+```text
+  YOUR TASK  -->  ASTER  -->  READ / EDIT / RUN
+                    |                |
+                 SESSION       APPROVE CHANGES
+```
+
+交互模式下，文件写入、编辑和命令执行默认需要确认。具体范围见[安全与权限](#安全与权限)。
 
 ## 快速开始
+
+[下载发布包](https://github.com/orz-ai/aster/releases/latest)，或按照下面的步骤从源码构建。
 
 ### 环境要求
 
@@ -43,6 +70,9 @@ cargo run --locked -p cli --
 
 使用 `/connect` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 搜索和选择模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。`/connect NAME` 可以编辑已有供应商。Windows 用户也可以在 `/connect` 中选择 **Continue with ChatGPT**。
 
+<details>
+<summary><strong>使用环境变量配置</strong></summary>
+
 也可以在项目目录创建 Git 已忽略的 `.env` 文件：
 
 ```dotenv
@@ -52,6 +82,8 @@ OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
 `OPENAI_BASE_URL` 可省略，默认使用 OpenAI API。没有选择已保存供应商时，程序使用环境变量配置。显式指定的 `--model` 覆盖本次调用的模型；否则，恢复会话时的模型选择优先于已保存的默认模型和环境变量。
+
+</details>
 
 供应商配置保存在 `~/.aster/providers.json`，可通过 `ASTER_HOME` 更改目录。凭据与供应商配置分开保存，优先使用系统凭据库。在 Unix 上，如果系统凭据库不可用，凭据会以**明文**保存在 `credentials` 子目录中，目录权限为 `0700`，文件权限为 `0600`。请保护该目录，不要提交或分享。会话日志记录供应商和模型 ID，不记录 API Key。
 
@@ -65,6 +97,13 @@ git diff | cargo run --locked -p cli -- --print "审查这些更改"
 cargo run --locked -p cli -- --mode json "检查这个仓库"
 cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
 ```
+
+## 安全与权限
+
+交互模式下，写入、编辑和命令执行默认需要确认。可选的 Linux 沙箱有独立的文件与网络限制。
+
+<details>
+<summary><strong>审批策略与文件访问范围</strong></summary>
 
 Agent 工具以当前用户的权限运行。默认情况下，交互界面会在执行 `write`、`edit` 或 `bash` 前询问：仅允许本次、在当前会话允许完全相同的工具和参数，或拒绝。切换或新建会话会清除会话授权；读取文件无需审批。确认窗口显示工作目录和参数，可使用 PageUp/PageDown 查看长内容，Esc 停止本轮回复。
 
@@ -84,6 +123,10 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 这些限制适用于文件工具及 Agent 读取的项目指令，不限制用户明确提供的 `@path` 输入、会话存储或获准执行的 shell 命令。它们不是操作系统沙箱，不能防御所有并发文件系统变更或各平台的硬链接行为。
 
+</details>
+
+## 终端命令
+
 终端界面中，Enter 发送消息，Shift+Enter 换行；如果终端无法区分 Shift+Enter，可以使用 Ctrl+J 换行。回复过程中按 Esc 可停止当前回复并继续对话；工具已产生的更改不会撤销，子进程或后台进程也可能继续运行。使用鼠标滚轮或 PageUp/PageDown 滚动，Ctrl+C 退出。输入 `/` 查看命令，Tab 补全匹配的命令。
 
 底部状态栏会根据终端宽度精简显示；token 数以缩写形式显示估算值，`*` 表示使用保守阈值，`+` 表示已压缩。输入 `/status` 查看完整数字和模型名称。
@@ -99,15 +142,28 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 | `/session`、`/new`、`/help`、`/exit` | 查看当前会话、新建会话、显示帮助或退出。 |
 | `/refresh-models [服务商名称]` | 刷新指定服务商；省略名称时使用当前服务商。 |
 
+<details>
+<summary><strong>模型发现与会话存储</strong></summary>
+
 模型刷新支持 ChatGPT 授权和提供 OpenAI 兼容 `GET /models` 接口的供应商。刷新结果会合并到已有列表，不删除手动添加或先前缓存的模型，也不会改变当前模型或默认模型；自定义供应商可以通过 `/connect NAME` 编辑旧模型；ChatGPT 账号的已缓存模型不会由刷新操作删除。部分服务商没有兼容的模型列表接口，或返回的列表包含不能用于聊天的模型；获取失败时可以手动填写模型 ID。仅使用环境变量、尚未保存为服务商时，请先通过 `/connect` 添加，再使用模型选择器。
 
 会话保存在当前目录的 `.aster/sessions` 下。使用 `--continue` 恢复最近的会话，使用 `--session path/to/session.jsonl` 打开指定会话，或使用 `--no-session` 创建内存会话。旧版 JSON 和版本 1 JSONL 会话可以读取和继续；新版本写入的类型化记录不能由旧版 Aster 读取。
 
 供应商表单中，Ctrl+A 清空当前字段；选中 API Key 字段时，Ctrl+K 可移除已保存的密钥。
 
+</details>
+
+<details>
+<summary><strong>网络错误与重试</strong></summary>
+
 ### 网络错误与重试
 
 模型请求会区分认证失败、限流、超时、连接错误和服务端错误。收到响应之前，Aster 对超时、连接失败、HTTP 408/429 和 500/502/503/504 最多重试两次，使用指数退避。它会遵守 `Retry-After`；若服务端要求等待超过 30 秒，则直接报告错误，不会提前重试。认证错误和证书错误不会重试。开始接收响应后发生错误时不会重放请求，避免重复显示流式内容或重复生成工具调用。Esc 可取消请求或重试等待。此前的请求即使连接失败，也可能已被供应商处理并计费。
+
+</details>
+
+<details>
+<summary><strong>上下文用量与对话压缩</strong></summary>
 
 ### 长对话上下文
 
@@ -116,6 +172,11 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 Aster 优先使用供应商模型元数据中的上下文窗口；`--context-window 128000` 可以显式覆盖。两者都没有时，使用 32,768 token 作为**保守压缩阈值**，状态栏会标明；它不是对模型真实窗口大小的断言。达到所选窗口或保守阈值的 75% 时尝试压缩。若模型真实窗口更小，供应商仍可能在此前拒绝请求。
 
 供应商在流式输出前返回可识别的结构化上下文超限错误时，Aster 会尝试概括较早的完整对话并重试一次。如果没有可压缩的旧对话、摘要失败，或供应商使用了无法识别的错误格式，请求会报错，完整会话仍会保留。压缩保留首条用户消息和近期完整对话，但摘要可能遗漏细节，也会产生额外模型请求。ChatGPT 模型列表返回的窗口会按模型保存；其他供应商可根据其文档使用参数覆盖。
+
+</details>
+
+<details>
+<summary><strong>Linux 命令沙箱</strong></summary>
 
 ### 命令沙箱
 
@@ -129,6 +190,8 @@ aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
 沙箱只影响 shell 工具，不影响模型供应商连接、内置文件工具、会话或 `@path` 输入；操作确认策略仍然生效。命令可读取配置的读目录，并可读取和写入写目录（可写目录不能保证只写）。沙箱还只读挂载 `/usr` 和系统程序目录，提供临时 `/tmp`，清空原有环境变量；因此部分开发工具、凭据和代理需要另行配置。沙箱根目录不得与系统目录冲突。
 
 网络关闭使用 Linux 网络命名空间，阻止直接访问宿主机 IP 网络；如果授权目录包含可连接的 Unix 套接字，命令仍可能借助宿主服务访问网络，请勿将此模式当作完整的网络防火墙。硬链接、授权目录中的敏感文件和并发目录替换也需谨慎处理。该功能不是容器或虚拟机安全边界。需要 `/usr/bin/bwrap`、内核命名空间支持和相应权限；不可用时命令执行失败，不会自动降级。macOS 和 Windows 暂不支持此模式。
+
+</details>
 
 ## 开发
 
@@ -158,4 +221,4 @@ GitHub Release。压缩包命名为 `Aster-v1.0.0-<目标平台>`；每次成功
 | `ui` | GPUI 桌面应用骨架。 |
 | `cli` | 终端界面和命令行入口。 |
 
-交互模式和 `ask` 都使用编码 Agent；`ask` 使用全新的内存会话。内存会话不会隔离对文件系统的操作。评估用例提供 `expected` 时会比较输出；未提供时，执行成功即视为通过。重试、批量调度和 SQLite 尚未实现。
+交互模式和 `ask` 都使用编码 Agent；`ask` 使用全新的内存会话。内存会话不会隔离对文件系统的操作。评估用例提供 `expected` 时会比较输出；未提供时，执行成功即视为通过。评估重试、批量调度和 SQLite 尚未实现。
