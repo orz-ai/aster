@@ -12,7 +12,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: Check whether packaging is needed
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: python scripts/release_gate.py "$BEFORE" "$AFTER"
+
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     name: Build ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -37,7 +54,7 @@ jobs:
           python-version: '3.x'
       - name: Verify release publishing logic
         if: runner.os == 'Linux'
-        run: python -m unittest scripts.test_release -v
+        run: python -m unittest scripts.test_release scripts.test_release_gate -v
       - name: Build and package
         run: python scripts/package.py --target ${{ matrix.target }} --version v1.0.0
       - uses: actions/upload-artifact@v4
@@ -54,6 +71,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: package-*
@@ -73,8 +93,11 @@ jobs:
           tag="v1.0.0"
           main_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/main" --jq '.object.sha')"
           if [ "$main_sha" != "$RELEASE_SHA" ]; then
-            echo "Skipping an outdated main build ($RELEASE_SHA); current main is $main_sha."
-            exit 0
+            # A documentation-only push must not suppress an in-flight code release.
+            if ! git fetch --no-tags origin main || ! python scripts/release_gate.py "$RELEASE_SHA" "$main_sha" --check; then
+              echo "Skipping an outdated main build ($RELEASE_SHA); current main is $main_sha."
+              exit 0
+            fi
           fi
           if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
             gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" \

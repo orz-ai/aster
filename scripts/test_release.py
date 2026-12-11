@@ -18,7 +18,7 @@ def publish_script():
 
 
 class PublishTests(unittest.TestCase):
-    def run_publish(self, *, tag_exists, release_exists, current_sha="abc123"):
+    def run_publish(self, *, tag_exists, release_exists, current_sha="abc123", later_docs=False):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             bin_dir = root / "bin"
@@ -39,6 +39,12 @@ class PublishTests(unittest.TestCase):
                     sys.exit(0 if os.environ["TEST_RELEASE_EXISTS"] == "1" else 1)
             '''))
             fake_gh.chmod(0o755)
+            fake_git = bin_dir / "git"
+            fake_git.write_text("#!/bin/sh\nexit 0\n")
+            fake_git.chmod(0o755)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "release_gate.py").write_text("import os, sys\nsys.exit(0 if os.environ['TEST_LATER_DOCS'] == '1' else 1)\n")
             dist = root / "dist"
             dist.mkdir()
             (dist / "Aster-v1.0.0-x86_64-unknown-linux-gnu.tar.gz").touch()
@@ -48,6 +54,7 @@ class PublishTests(unittest.TestCase):
                 "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
                 "GH_REPO": "example/aster", "RELEASE_SHA": "abc123",
                 "TEST_MAIN_SHA": current_sha, "TEST_CALLS": str(log),
+                "TEST_LATER_DOCS": str(int(later_docs)),
                 "TEST_TAG_EXISTS": str(int(tag_exists)),
                 "TEST_RELEASE_EXISTS": str(int(release_exists)),
             })
@@ -67,6 +74,10 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(any(call[:3] == ["api", "--method", "PATCH"] and "sha=abc123" in call and "force=true" in call for call in calls))
         self.assertTrue(any(call[:3] == ["release", "upload", "v1.0.0"] and "--clobber" in call for call in calls))
         self.assertTrue(any(call[:3] == ["release", "edit", "v1.0.0"] and "--latest" in call for call in calls))
+
+    def test_docs_push_does_not_suppress_inflight_release(self):
+        calls = self.run_publish(tag_exists=False, release_exists=False, current_sha="newer", later_docs=True)
+        self.assertTrue(any(call[:2] == ["release", "create"] for call in calls))
 
     def test_old_build_cannot_replace_newer_main(self):
         calls = self.run_publish(tag_exists=True, release_exists=True, current_sha="newer")
