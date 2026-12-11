@@ -16,6 +16,9 @@
 
 [快速开始](#快速开始) · [使用方法](#使用方法) · [终端命令](#终端命令) · [开发](#开发)
 
+
+<img src="aster.webp" alt="Aster 在 Windows、Linux 和 macOS 上的界面" width="100%">
+
 </div>
 
 ---
