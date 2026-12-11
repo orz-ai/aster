@@ -1,12 +1,6 @@
 <div align="center">
 
-<pre>
-    _    ____ _____ _____ ____
-   / \  / ___|_   _| ____|  _ \
-  / _ \ \___ \ | | |  _| | |_) |
- / ___ \ ___) || | | |___|  _ &lt;
-/_/   \_\____/ |_| |_____|_| \_\
-</pre>
+<img src="aster.webp" alt="Aster on Windows, Linux, and macOS" width="100%">
 
 **A terminal-first AI coding assistant, built with Rust.**
 
@@ -17,7 +11,6 @@
 [Get started](#getting-started) · [Usage](#usage) · [Commands](#terminal-commands) · [Development](#development)
 
 
-<img src="aster.webp" alt="Aster on Windows, Linux, and macOS" width="100%">
 
 </div>
 
