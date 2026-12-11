@@ -41,7 +41,7 @@ Start Aster in an interactive terminal:
 cargo run --locked -p cli --
 ```
 
-Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to select a model. Press `Shift+D` in the model picker to make the selected model the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
+Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
 
 Alternatively, create a Git-ignored `.env` file in the project directory:
 
@@ -66,23 +66,67 @@ cargo run --locked -p cli -- --mode json "Inspect this repository"
 cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 ```
 
-The agent's tools operate with the current user's permissions and can modify files or execute commands. Limit them with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
+The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, or deny. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
+
+Use `--approval deny` to reject these operations or `--approval allow` to run them without asking. In non-interactive mode, the default `ask` policy denies operations that require approval; use `--approval allow` only when unattended execution is intended. These policies are not a sandbox: approved commands run with the current user's permissions. Limit tools with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
+
+Press Esc to stop the current turn. Shell commands are terminated as a process group on Unix or with `taskkill /T` on Windows; the tool result reports cleanup failures and the command PID. Processes that detach from the group or tree cannot always be identified or stopped, so verify any background tasks separately.
+
+### File-tool directory access
+
+The built-in `read`, `write`, and `edit` tools default to the directory where Aster was started. Set read and write roots independently with repeatable `--read-dir` and `--write-dir` options. Specifying a list replaces the default for that access type; use `.` explicitly if the starting directory should remain accessible:
+
+```sh
+cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./src
+```
+
+Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools and project instructions read by the agent; they do not constrain explicitly supplied `@path` input, session storage, or approved shell commands. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
 
 In the terminal interface, Enter sends a message and Shift+Enter inserts a newline when the terminal reports the modifier. If your terminal cannot distinguish Shift+Enter, use Ctrl+J instead. Press Esc while a response is running to stop it and continue the conversation; already executed tool effects remain, and detached or child processes may continue running. Use the mouse wheel or PageUp/PageDown to scroll, and Ctrl+C to exit. Type `/` to discover commands; Tab completes a matching command.
+
+The footer adapts to terminal width. Counts are compact estimates (`*` marks the fallback threshold and `+` indicates compaction); use `/status` for exact displayed values and the full model name.
 
 | Command | Purpose |
 | --- | --- |
 | `/connect` | Add or edit a provider, or sign in with ChatGPT on Windows. |
 | `/providers` | List providers; `/providers delete NAME` removes one. |
-| `/models` | Select a model; Shift+D sets the default. |
+| `/models` | Search and select a model; Ctrl+R refreshes its provider and Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
+| `/status` | Show the full model name and context usage details. |
 | `/sessions` or `/resume` | Search and switch sessions. |
 | `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
-| `/refresh-models` | Retry fetching models for an authorized ChatGPT account. |
+| `/refresh-models [provider]` | Refresh the named provider, or the current provider when omitted. |
+
+Model discovery supports ChatGPT authorization and providers exposing an OpenAI-compatible `GET /models` endpoint. Results are merged with the existing list; manual and previously cached models, the current model, and the default are preserved. For custom providers, remove old models by editing the provider with `/connect NAME`; refreshing a ChatGPT account does not delete cached models. Some providers do not expose a compatible listing endpoint or may list models that cannot be used for chat; enter model IDs manually if discovery fails. When using environment variables without a saved provider, first add the provider through `/connect` to use the picker.
 
 Sessions are saved under `.aster/sessions` in the current directory. Use `--continue` to resume the latest session, `--session path/to/session.jsonl` to open a specific session, or `--no-session` for an in-memory session. Older JSON and version 1 JSONL sessions can be read and continued; new typed records are not readable by older Aster versions.
 
 In the provider form, Ctrl+A clears the current field and Ctrl+K removes an existing API key when the key field is selected.
+
+### Network retries
+
+Model requests distinguish authentication failures, rate limits, timeouts, connection errors, and server errors. Before a response starts, Aster retries timeouts, connection failures, HTTP 408/429 and 500/502/503/504 up to twice with exponential backoff. It respects `Retry-After`; if the requested wait exceeds 30 seconds, it reports the error instead of retrying early. Authentication and certificate errors are not retried. Once a response begins, failures are reported without replaying the request, avoiding duplicate streamed text or tool calls. Esc can cancel a request or a retry wait. A retry may still incur provider charges if the earlier request was processed before the connection failed.
+
+### Long conversations
+
+The status line distinguishes estimated current context from the input and output token counts reported by the provider for the last request. When usage is available, Aster uses it as a baseline and estimates subsequent messages; without it, the entire count is a rough estimate. This is not a model-specific tokenizer and is not a billing figure. ChatGPT Responses usage and non-streaming OpenAI-compatible usage are captured when returned. For streaming Chat Completions, Aster requests usage on the official OpenAI endpoint; set `ASTER_REQUEST_USAGE=1` for compatible providers that support `stream_options.include_usage`. Some providers omit usage or reject this option. In PowerShell, set it with `$env:ASTER_REQUEST_USAGE="1"` before starting Aster.
+
+Aster uses the context window supplied by model metadata when available. `--context-window 128000` overrides it. When neither is available, Aster uses 32,768 tokens as a **conservative compaction threshold**, not as a claim about the model's real limit, and labels it in the status line. The configured or fallback threshold triggers compaction at 75% of its value. A model with a smaller actual window may still reject a request before that point.
+
+If a provider returns a recognized structured context-window overflow error before streaming output, Aster attempts to summarize older complete turns and retries once. If there are no eligible turns, summarization fails, or the provider uses an unrecognized error format, the request fails and the full session remains available. Compaction preserves the first user message and recent complete turns but summaries can omit details; it also incurs an extra model request. Model windows obtained from the ChatGPT model list are stored per model; for other providers, set the override to the documented limit.
+
+### Shell sandbox
+
+On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP networking is disabled by default; `--sandbox-network on` enables it. For example:
+
+```sh
+aster --sandbox restricted
+aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
+```
+
+The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read roots and read and write the write roots (writable directories cannot be made write-only). The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories.
+
+Disabling networking uses a Linux network namespace and blocks direct host IP networking. Unix sockets in an authorized directory can still connect to host services and provide indirect network access, so this is not a complete network firewall. Take care with hard links, sensitive files inside authorized roots, and concurrent root replacement. This is not a container or VM security boundary. It requires `/usr/bin/bwrap`, kernel namespace support, and sufficient permissions; commands fail without an unsandboxed fallback when unavailable. Restricted mode is not yet supported on macOS or Windows.
 
 ## Development
 
@@ -95,7 +139,7 @@ cargo run --locked -p cli -- ui     # Desktop scaffold
 Every push to `main` builds the default CLI for Linux x64, Windows x64,
 macOS Intel, and macOS Apple Silicon. After all four builds pass, GitHub
 Actions publishes their archives and SHA-256 checksums to a GitHub Release
-named `build-<commit-sha>`. Re-running the workflow updates the same release.
+named `Aster v1.0.0` with the tag `v1.0.0`. Archives are named `Aster-v1.0.0-<target>`. Each successful build updates the tag and assets to the latest `main` commit.
 These builds are not code-signed or notarized.
 
 To build and package locally on a matching host, install Python 3 and the Rust

@@ -8,7 +8,7 @@ use domain::{
 use serde_json::{json, Value};
 use storage::session::Session;
 
-use crate::CodingAgent;
+use crate::{ApprovalPolicy, CodingAgent, FileAccess};
 
 /// Runs each evaluation in a fresh in-memory conversation. The caller chooses
 /// the working directory and enabled tools, including any filesystem isolation.
@@ -16,6 +16,10 @@ pub struct CodingAgentRunner {
     provider: Arc<dyn ModelProvider>,
     cwd: PathBuf,
     selected_tools: Vec<String>,
+    approval_policy: ApprovalPolicy,
+    file_access: Option<FileAccess>,
+    shell_sandbox: crate::ShellSandbox,
+    context_window: Option<usize>,
 }
 
 impl CodingAgentRunner {
@@ -28,7 +32,29 @@ impl CodingAgentRunner {
             provider,
             cwd,
             selected_tools,
+            approval_policy: ApprovalPolicy::Ask,
+            file_access: None,
+            shell_sandbox: crate::ShellSandbox::Off,
+            context_window: None,
         }
+    }
+
+    pub fn with_approval_policy(mut self, policy: ApprovalPolicy) -> Self {
+        self.approval_policy = policy;
+        self
+    }
+    pub fn with_file_access(mut self, access: FileAccess) -> Self {
+        self.file_access = Some(access);
+        self
+    }
+
+    pub fn with_context_window(mut self, tokens: Option<usize>) -> Self {
+        self.context_window = tokens;
+        self
+    }
+    pub fn with_shell_sandbox(mut self, sandbox: crate::ShellSandbox) -> Self {
+        self.shell_sandbox = sandbox;
+        self
     }
 
     async fn execute(
@@ -51,6 +77,12 @@ impl CodingAgentRunner {
             self.selected_tools.clone(),
         );
         agent.set_event_handler(on_event);
+        agent.set_approval_policy(self.approval_policy);
+        agent.set_shell_sandbox(self.shell_sandbox);
+        agent.set_context_window(self.context_window);
+        if let Some(access) = &self.file_access {
+            agent.set_file_access(access.clone());
+        }
         agent
             .turn(&prompt)
             .await
@@ -135,6 +167,7 @@ mod tests {
             Ok(ModelResponse {
                 output,
                 streamed: false,
+                usage: None,
             })
         }
     }

@@ -11,10 +11,16 @@ use uuid::Uuid;
 
 pub mod agent;
 pub mod coding_runner;
+pub mod file_access;
 pub mod tools;
 
-pub use agent::{AgentEventHandler, CodingAgent};
+pub use agent::{
+    AgentEventHandler, ApprovalDecision, ApprovalHandler, ApprovalPolicy, ApprovalRequest,
+    CodingAgent,
+};
 pub use coding_runner::CodingAgentRunner;
+pub use file_access::FileAccess;
+pub use tools::ShellSandbox;
 
 pub struct Runner {
     agent: Arc<dyn AgentRunner>,

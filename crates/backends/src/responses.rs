@@ -11,7 +11,7 @@ pub struct ResponsesProvider {
     client: reqwest::Client,
     model: String,
     access_token: String,
-    endpoint: String,
+    pub(crate) endpoint: String,
 }
 
 impl ResponsesProvider {
@@ -128,29 +128,21 @@ impl ModelProvider for ResponsesProvider {
                 "missing model or ChatGPT access token".into(),
             ));
         }
-        let response = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(&self.access_token)
-            .json(&request_body(&self.model, request))
-            .send()
-            .await
-            .map_err(|error| {
-                BackendError::Request(format!("Responses API request failed: {error}"))
-            })?;
-        if !response.status().is_success() {
-            return Err(BackendError::Request(format!(
-                "Responses API HTTP {}",
-                response.status()
-            )));
-        }
+        let response = crate::retry::send(
+            self.client
+                .post(&self.endpoint)
+                .bearer_auth(&self.access_token)
+                .json(&request_body(&self.model, request)),
+        )
+        .await?;
         let mut stream = response.bytes_stream();
         let mut pending = Vec::new();
         let mut completed = None;
+        let mut usage = None;
         while let Some(chunk) = stream.next().await {
-            pending.extend_from_slice(
-                &chunk.map_err(|error| BackendError::Request(error.to_string()))?,
-            );
+            pending.extend_from_slice(&chunk.map_err(|error| {
+                crate::retry::network_error(error, "reading Responses stream (not retried)")
+            })?);
             while let Some(end) = pending.iter().position(|b| *b == b'\n') {
                 let line: Vec<_> = pending.drain(..=end).collect();
                 let line = std::str::from_utf8(&line)
@@ -171,11 +163,12 @@ impl ModelProvider for ResponsesProvider {
                         }
                     }
                     Some("response.completed") => {
+                        usage = crate::streaming::usage(&event["response"]);
                         completed = Some(completed_message(&event["response"])?);
                     }
                     Some("response.failed" | "response.incomplete" | "error") => {
                         return Err(BackendError::Request(
-                            "Responses API request failed or was incomplete".into(),
+                            "Responses API request failed or was incomplete (not retried)".into(),
                         ))
                     }
                     _ => {}
@@ -184,9 +177,12 @@ impl ModelProvider for ResponsesProvider {
         }
         Ok(ModelResponse {
             output: completed.ok_or_else(|| {
-                BackendError::Request("Responses stream ended before completion".into())
+                BackendError::Request(
+                    "Responses stream ended before completion (not retried)".into(),
+                )
             })?,
             streamed: true,
+            usage,
         })
     }
 }
@@ -262,7 +258,7 @@ mod tests {
             let text = format!(
                 "data: {}\n\ndata: {}\n\n",
                 json!({"type":"response.output_text.delta","delta":"hello"}),
-                json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":123,"output_tokens":45},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
             );
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
         });
@@ -287,6 +283,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&*output.lock().unwrap(), "hello");
+        assert_eq!(
+            result.usage,
+            Some(domain::ModelUsage {
+                input_tokens: 123,
+                output_tokens: 45
+            })
+        );
         assert!(
             matches!(&result.output.content[1], ContentBlock::ToolCall { call } if call.id == "call")
         );

@@ -1,10 +1,12 @@
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::Agent;
 use crate::providers::{self, Config, Provider, Selection};
+use crate::terminal_backend::TerminalBackend;
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -16,26 +18,46 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
-    ToolStart { name: String, arguments: String },
-    ToolEnd { error: bool, output: String },
+    ContextUsage(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool),
+    ToolStart {
+        name: String,
+        arguments: String,
+    },
+    ToolEnd {
+        error: bool,
+        output: String,
+    },
     Finished(Result<bool, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
     ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
     ModelsRefreshed(Result<(Config, String), String>),
-    Notice(String),
+    Success(String),
+    Warning(String),
+    Error(String),
+    Approval(
+        runtime::ApprovalRequest,
+        tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
+    ),
+}
+
+struct ApprovalPrompt {
+    request: runtime::ApprovalRequest,
+    reply: tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
+    selected: usize,
+    scroll: u16,
 }
 
 enum Command {
@@ -46,7 +68,7 @@ enum Command {
     ReloadConfig,
     ChatgptLogin(Option<String>),
     DeleteChatgpt(String),
-    RefreshModels,
+    RefreshModels(Option<String>),
 }
 
 struct ProviderForm {
@@ -62,15 +84,57 @@ struct ModelPicker {
     items: Vec<(String, Selection)>,
     selected: usize,
     query: String,
+    feedback: Option<String>,
 }
 impl ModelPicker {
     fn filtered(&self) -> Vec<&(String, Selection)> {
         let query = self.query.to_lowercase();
         self.items
             .iter()
-            .filter(|(name, _)| name.to_lowercase().contains(&query))
+            .filter(|(name, selection)| {
+                name.to_lowercase().contains(&query)
+                    || selection.model.to_lowercase().contains(&query)
+                    || selection.provider_id.to_lowercase().contains(&query)
+            })
             .collect()
     }
+}
+
+fn provider_form_models(raw: &str, previous: Option<&Provider>) -> Vec<String> {
+    let supplied: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if supplied.is_empty() {
+        previous.map(|p| p.models.clone()).unwrap_or_default()
+    } else {
+        supplied
+    }
+}
+
+fn model_items(config: &Config) -> Vec<(String, Selection)> {
+    config
+        .providers
+        .iter()
+        .flat_map(|p| {
+            p.models.iter().map(move |m| {
+                let label = p
+                    .model_labels
+                    .get(m)
+                    .filter(|label| *label != m)
+                    .map_or_else(|| m.clone(), |label| format!("{label} ({m})"));
+                (
+                    format!("{} / {}", p.name, label),
+                    Selection {
+                        provider_id: p.id.clone(),
+                        model: m.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 struct SessionItem {
@@ -90,8 +154,9 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/connect", "添加或编辑服务商"),
     ("/providers", "管理服务商"),
     ("/models", "选择模型"),
-    ("/refresh-models", "刷新 ChatGPT 模型列表"),
+    ("/refresh-models", "刷新当前或指定服务商模型"),
     ("/settings", "查看配置"),
+    ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
     ("/clear", "新建会话"),
     ("/help", "帮助"),
@@ -117,7 +182,12 @@ enum Role {
     User,
     Assistant,
     Tool,
+    ToolError,
     Notice,
+    Status,
+    Success,
+    Warning,
+    Error,
 }
 struct Message {
     role: Role,
@@ -143,6 +213,8 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
+    context_usage: Option<(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool)>,
+    approval: Option<ApprovalPrompt>,
 }
 
 #[derive(Default)]
@@ -207,6 +279,8 @@ impl App {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         }
     }
 
@@ -265,11 +339,23 @@ impl App {
         Ok(())
     }
 
+    fn system_message(&mut self, role: Role, text: String) {
+        self.messages.push(Message { role, text });
+    }
     fn notice(&mut self, text: String) {
-        self.messages.push(Message {
-            role: Role::Notice,
-            text,
-        });
+        self.system_message(Role::Notice, text);
+    }
+    fn status(&mut self, text: String) {
+        self.system_message(Role::Status, text);
+    }
+    fn success(&mut self, text: String) {
+        self.system_message(Role::Success, text);
+    }
+    fn warning(&mut self, text: String) {
+        self.system_message(Role::Warning, text);
+    }
+    fn error(&mut self, text: String) {
+        self.system_message(Role::Error, text);
     }
 
     fn slash_matches(&self) -> Vec<&'static (&'static str, &'static str)> {
@@ -333,13 +419,32 @@ impl App {
             id: form.id.clone(),
             name,
             base_url: form.fields[1].trim().trim_end_matches('/').into(),
-            models: form.fields[2]
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            model_labels: Default::default(),
+            models: provider_form_models(
+                &form.fields[2],
+                self.config.providers.iter().find(|p| p.id == form.id),
+            ),
+            model_labels: self
+                .config
+                .providers
+                .iter()
+                .find(|p| {
+                    p.id == form.id
+                        && p.base_url.trim_end_matches('/')
+                            == form.fields[1].trim().trim_end_matches('/')
+                })
+                .map(|p| p.model_labels.clone())
+                .unwrap_or_default(),
+            model_context_windows: self
+                .config
+                .providers
+                .iter()
+                .find(|p| {
+                    p.id == form.id
+                        && p.base_url.trim_end_matches('/')
+                            == form.fields[1].trim().trim_end_matches('/')
+                })
+                .map(|p| p.model_context_windows.clone())
+                .unwrap_or_default(),
             has_key: !key.is_empty() || (form.had_key && !form.clear_key),
             kind: providers::ProviderKind::Custom,
         };
@@ -355,6 +460,23 @@ impl App {
             providers::delete_key(&form.id)?;
         }
         self.config = config;
+        Ok(())
+    }
+
+    fn refresh_selected_models(&mut self, sender: &Sender<Command>) -> Result<()> {
+        if self.busy {
+            return Ok(());
+        }
+        let Some(picker) = &mut self.model_picker else {
+            return Ok(());
+        };
+        let provider = picker
+            .filtered()
+            .get(picker.selected)
+            .map(|(_, selection)| selection.provider_id.clone());
+        sender.send(Command::RefreshModels(provider))?;
+        picker.feedback = Some("正在刷新服务商…".into());
+        self.busy = true;
         Ok(())
     }
 
@@ -378,20 +500,45 @@ impl App {
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.messages.clear();
+            self.context_usage = None;
             self.session_path = None;
             self.session_id = "（新会话，发送消息后创建）".into();
         } else if prompt == "/sessions" || prompt == "/resume" {
             if let Err(error) = self.open_sessions() {
-                self.notice(format!("读取会话列表失败: {error:#}"));
+                self.error(format!("读取会话列表失败: {error:#}"));
             }
         } else if prompt == "/session" {
-            self.notice(format!(
+            self.status(format!(
                 "会话 ID: {}\n文件: {}",
                 self.session_id,
                 self.session_path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "尚未保存".into())
+            ));
+        } else if prompt == "/status" {
+            let context = match self.context_usage {
+                Some((used, window, fallback, input, output, compacted)) => {
+                    let window = window.map_or_else(|| "未知".into(), |n| n.to_string());
+                    let label = if fallback {
+                        "保守压缩阈值，并非模型实际窗口"
+                    } else {
+                        "配置或供应商提供的窗口"
+                    };
+                    let usage = match (input, output) {
+                        (Some(i), Some(o)) => format!("上次供应商用量: 输入 {i} · 输出 {o} token"),
+                        _ => "上次供应商用量: 未返回".into(),
+                    };
+                    format!(
+                        "当前上下文: 约 {used} token{}\n窗口: {window} token（{label}）\n{usage}",
+                        if compacted { "（已压缩）" } else { "" }
+                    )
+                }
+                None => "上下文: 尚未统计，发送消息后更新".into(),
+            };
+            self.status(format!(
+                "当前模型: {}\n{}\n快捷键: Enter 发送 · Ctrl+J 换行 · Esc 停止 · /help 帮助",
+                self.model, context
             ));
         } else if prompt == "/connect" {
             self.connect_picker = Some(0);
@@ -405,7 +552,7 @@ impl App {
                 self.busy = true;
                 self.notice("正在浏览器中重新授权 ChatGPT。".into());
             } else if !name.is_empty() && existing.is_none() {
-                self.notice(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
+                self.warning(format!("没有名为 {name} 的服务商；输入 /connect 添加。"));
             } else {
                 self.provider_form = Some(match existing {
                     Some(p) => ProviderForm {
@@ -438,31 +585,25 @@ impl App {
                     },
                 });
             }
-        } else if prompt == "/refresh-models" {
+        } else if prompt == "/refresh-models" || prompt.starts_with("/refresh-models ") {
+            let provider = prompt.strip_prefix("/refresh-models").unwrap_or("").trim();
+            let provider = (!provider.is_empty()).then(|| provider.to_owned());
             self.busy = true;
-            sender.send(Command::RefreshModels)?;
-            self.notice("正在刷新 ChatGPT 模型列表…".into());
+            sender.send(Command::RefreshModels(provider))?;
+            self.notice("正在刷新模型列表…".into());
         } else if prompt == "/models" || prompt == "/model" {
-            let items = self
-                .config
-                .providers
-                .iter()
-                .flat_map(|p| {
-                    p.models.iter().map(move |m| {
-                        (
-                            format!("{} / {}", p.name, p.model_labels.get(m).unwrap_or(m)),
-                            Selection {
-                                provider_id: p.id.clone(),
-                                model: m.clone(),
-                            },
-                        )
-                    })
-                })
-                .collect();
+            let feedback = match Config::load() {
+                Ok(config) => {
+                    self.config = config;
+                    None
+                }
+                Err(error) => Some(format!("读取最新配置失败，显示已有列表: {error:#}")),
+            };
             self.model_picker = Some(ModelPicker {
-                items,
+                items: model_items(&self.config),
                 selected: 0,
                 query: String::new(),
+                feedback,
             });
         } else if prompt == "/providers" {
             let list = self
@@ -483,7 +624,7 @@ impl App {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.notice(format!(
+            self.status(format!(
                 "服务商列表:\n{}\n编辑: /connect 名称；删除: /providers delete 名称",
                 if list.is_empty() {
                     "（暂无，输入 /connect 添加）"
@@ -521,17 +662,17 @@ impl App {
                                 providers::delete_key(&provider.id)
                             };
                             if let Err(error) = removal {
-                                self.notice(format!("服务商已删除，但凭证删除失败: {error:#}"));
+                                self.warning(format!("服务商已删除，但凭证删除失败: {error:#}"));
                             }
                         }
-                        self.notice(format!(
+                        self.success(format!(
                             "已删除服务商 {name}。已打开的会话需要重新选择模型。"
                         ));
                     }
-                    Err(error) => self.notice(format!("删除失败: {error:#}")),
+                    Err(error) => self.error(format!("删除失败: {error:#}")),
                 }
             } else {
-                self.notice(format!("找不到服务商: {name}"));
+                self.warning(format!("找不到服务商: {name}"));
             }
         } else if prompt == "/settings" {
             let default = self
@@ -545,7 +686,7 @@ impl App {
                         .map(|p| format!("{} / {}", p.name, s.model))
                 })
                 .unwrap_or_else(|| "未设置（使用环境变量）".into());
-            self.notice(format!(
+            self.status(format!(
                 "当前模型: {}\n默认模型: {}\n配置文件: {}\n在 /models 中按 D 设置默认模型",
                 self.model,
                 default,
@@ -554,7 +695,7 @@ impl App {
                     .unwrap_or_default()
             ));
         } else if prompt.starts_with('/') {
-            self.notice(format!("未知命令: {prompt}。输入 /help 查看命令。"));
+            self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
             self.messages.push(Message {
                 role: Role::User,
@@ -577,10 +718,11 @@ impl App {
                         self.session_id = session.id.to_string();
                         self.cwd = session.cwd.display().to_string();
                         self.session_path = Some(path);
+                        self.context_usage = None;
                         self.messages = session_messages(&session);
                         self.scroll = ScrollState::default();
                     }
-                    Err(error) => self.notice(format!("切换会话失败: {error}")),
+                    Err(error) => self.error(format!("切换会话失败: {error}")),
                 }
             }
             UiEvent::SessionInfo(id, path) => {
@@ -589,12 +731,13 @@ impl App {
             }
             UiEvent::ModelChanged(result) => {
                 self.busy = false;
+                self.context_usage = None;
                 match result {
                     Ok(model) => {
                         self.model = model.clone();
-                        self.notice(format!("当前模型: {model}"));
+                        self.status(format!("当前模型: {model}"));
                     }
-                    Err(error) => self.notice(format!("切换模型失败: {error}")),
+                    Err(error) => self.error(format!("切换模型失败: {error}")),
                 }
             }
             UiEvent::ChatgptLogin(result) => {
@@ -609,30 +752,63 @@ impl App {
                         self.config = config;
                         if let Some(model) = model {
                             self.model = model.clone();
-                            self.notice(format!(
+                            self.success(format!(
                                 "ChatGPT 登录成功，当前模型: {model}。输入 /models 可切换。"
                             ));
                         } else if let Some(warning) = warning {
-                            self.notice(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后输入 /refresh-models。"));
+                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后在 /models 中按 Ctrl+R。"));
                         }
                     }
-                    Err(error) => self.notice(format!("ChatGPT 登录失败: {error}")),
+                    Err(error) => self.error(format!("ChatGPT 登录失败: {error}")),
                 }
             }
             UiEvent::ModelsRefreshed(result) => {
                 self.busy = false;
                 self.messages.retain(|message| {
-                    !(message.role == Role::Notice && message.text == "正在刷新 ChatGPT 模型列表…")
+                    !(message.role == Role::Notice && message.text == "正在刷新模型列表…")
                 });
                 match result {
                     Ok((config, message)) => {
                         self.config = config;
-                        self.notice(format!("{message}\n输入 /models 选择模型。"));
+                        if let Some(picker) = &mut self.model_picker {
+                            let selected = picker
+                                .filtered()
+                                .get(picker.selected)
+                                .map(|(_, selection)| selection.clone());
+                            picker.items = model_items(&self.config);
+                            picker.selected = selected
+                                .and_then(|wanted| {
+                                    picker.filtered().iter().position(|(_, s)| *s == wanted)
+                                })
+                                .unwrap_or(0);
+                            picker.feedback = Some(message.clone());
+                        }
+                        self.success(format!(
+                            "{message} 手动添加的模型已保留；输入 /models 选择模型。"
+                        ));
                     }
-                    Err(error) => self.notice(format!("刷新模型失败: {error}")),
+                    Err(error) => {
+                        if let Some(picker) = &mut self.model_picker {
+                            picker.feedback = Some(format!("刷新失败: {error}"));
+                        }
+                        self.error(format!("刷新模型失败: {error}"));
+                    }
                 }
             }
-            UiEvent::Notice(text) => self.notice(text),
+            UiEvent::Success(text) => self.success(text),
+            UiEvent::Warning(text) => self.warning(text),
+            UiEvent::Error(text) => self.error(text),
+            UiEvent::ContextUsage(used, window, fallback, input, output, compacted) => {
+                self.context_usage = Some((used, window, fallback, input, output, compacted))
+            }
+            UiEvent::Approval(request, reply) => {
+                self.approval = Some(ApprovalPrompt {
+                    request,
+                    reply,
+                    selected: 2,
+                    scroll: 0,
+                });
+            }
             UiEvent::Delta(text) => {
                 if self
                     .messages
@@ -657,7 +833,10 @@ impl App {
                     .filter(|message| message.role == Role::Tool)
                 {
                     let preview: String = output.chars().take(1200).collect();
-                    message.text.push_str(if error { "\n错误: " } else { "\n" });
+                    if error {
+                        message.role = Role::ToolError;
+                    }
+                    message.text.push('\n');
                     message.text.push_str(&preview);
                     if output.chars().count() > 1200 {
                         message.text.push_str("…");
@@ -667,10 +846,11 @@ impl App {
             UiEvent::Finished(result) => {
                 self.busy = false;
                 self.cancel_turn = None;
+                self.approval = None;
                 match result {
                     Ok(true) => {}
                     Ok(false) => self.notice("已停止当前回复。".into()),
-                    Err(error) => self.notice(format!("错误: {error}")),
+                    Err(error) => self.error(error),
                 }
             }
         }
@@ -704,7 +884,11 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
             }
             domain::Message::ToolResult { result } => {
                 messages.push(Message {
-                    role: Role::Tool,
+                    role: if result.is_error {
+                        Role::ToolError
+                    } else {
+                        Role::Tool
+                    },
                     text: result.output.chars().take(1200).collect(),
                 });
             }
@@ -715,7 +899,7 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
 }
 
 struct Screen {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<TerminalBackend<Stdout>>,
     keyboard_enhanced: bool,
 }
 impl Screen {
@@ -737,7 +921,7 @@ impl Screen {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        match Terminal::new(CrosstermBackend::new(stdout)) {
+        match Terminal::new(TerminalBackend::new(stdout)) {
             Ok(mut terminal) => {
                 let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
                     .unwrap_or(false)
@@ -790,11 +974,24 @@ pub fn interactive(
 ) -> Result<()> {
     let mut app = App::new(&agent);
     if let Some(error) = agent.selection_error() {
-        app.notice(format!("会话模型不可用: {error}"));
+        app.error(format!("会话模型不可用: {error}"));
     }
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     agent.set_ui(event_tx.clone());
+    let approval_events = event_tx.clone();
+    agent.set_approval_handler(Arc::new(move |request| {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let sent = approval_events
+            .send(UiEvent::Approval(request, sender))
+            .is_ok();
+        Box::pin(async move {
+            if !sent {
+                return runtime::ApprovalDecision::Deny;
+            }
+            receiver.await.unwrap_or(runtime::ApprovalDecision::Deny)
+        })
+    }));
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
@@ -850,11 +1047,13 @@ pub fn interactive(
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ChatgptLogin(result));
                 }
-                Command::RefreshModels => {
-                    let result = runtime
-                        .block_on(crate::chatgpt::refresh_models())
-                        .and_then(|message| {
-                            agent.reload_config()?;
+                Command::RefreshModels(requested) => {
+                    let result = agent
+                        .reload_model_catalog()
+                        .and_then(|_| agent.catalog_provider_id(requested.as_deref()))
+                        .and_then(|id| runtime.block_on(crate::model_catalog::refresh(&id)))
+                        .and_then(|(_, message)| {
+                            agent.reload_model_catalog()?;
                             Ok((agent.config().clone(), message))
                         })
                         .map_err(|error| format!("{error:#}"));
@@ -863,12 +1062,12 @@ pub fn interactive(
                 Command::DeleteChatgpt(id) => {
                     let revoked = runtime.block_on(crate::chatgpt::revoke(&id));
                     let deleted = crate::chatgpt::delete_credentials(&id);
-                    let message = match (revoked,deleted) {
-                        (Ok(()),Ok(())) => "ChatGPT 授权已撤销，本地凭证已删除。".to_owned(),
-                        (Err(_),Ok(())) => "本地凭证已删除，但未能确认远程授权已撤销；可在 ChatGPT 设置中断开连接。".to_owned(),
-                        (_,Err(error)) => format!("删除本地凭证失败: {error:#}"),
+                    let event = match (revoked, deleted) {
+                        (Ok(()), Ok(())) => UiEvent::Success("ChatGPT 授权已撤销，本地凭证已删除。".into()),
+                        (Err(_), Ok(())) => UiEvent::Warning("本地凭证已删除，但未能确认远程授权已撤销；可在 ChatGPT 设置中断开连接。".into()),
+                        (_, Err(error)) => UiEvent::Error(format!("删除本地凭证失败: {error:#}")),
                     };
-                    let _ = event_tx.send(UiEvent::Notice(message));
+                    let _ = event_tx.send(event);
                 }
                 Command::Run(prompt, mut cancel) => {
                     let result = runtime
@@ -900,6 +1099,7 @@ pub fn interactive(
             continue;
         }
         match event::read()? {
+            Event::Paste(_) if app.approval.is_some() => {}
             Event::Paste(text) => {
                 if let Some(form) = &mut app.provider_form {
                     form.fields[form.field].push_str(&text.replace(['\r', '\n'], ""));
@@ -925,6 +1125,54 @@ pub fn interactive(
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
                     break;
+                }
+                if let Some(approval) = &mut app.approval {
+                    let choice = match key.code {
+                        KeyCode::Char('1') => Some(runtime::ApprovalDecision::AllowOnce),
+                        KeyCode::Char('2') => Some(runtime::ApprovalDecision::AllowSession),
+                        KeyCode::Char('3') => Some(runtime::ApprovalDecision::Deny),
+                        KeyCode::Up | KeyCode::Left => {
+                            approval.selected = approval.selected.saturating_sub(1);
+                            None
+                        }
+                        KeyCode::Down | KeyCode::Right => {
+                            approval.selected = (approval.selected + 1).min(2);
+                            None
+                        }
+                        KeyCode::PageUp => {
+                            approval.scroll = approval.scroll.saturating_sub(8);
+                            None
+                        }
+                        KeyCode::PageDown => {
+                            approval.scroll = approval.scroll.saturating_add(8);
+                            None
+                        }
+                        KeyCode::Enter => Some(
+                            [
+                                runtime::ApprovalDecision::AllowOnce,
+                                runtime::ApprovalDecision::AllowSession,
+                                runtime::ApprovalDecision::Deny,
+                            ][approval.selected],
+                        ),
+                        KeyCode::Esc => {
+                            app.stop_turn();
+                            app.approval = None;
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    if let Some(choice) = choice {
+                        let size = screen.terminal.size()?;
+                        if choice != runtime::ApprovalDecision::Deny
+                            && (size.width < 44 || size.height < 10)
+                        {
+                            continue;
+                        }
+                        if let Some(prompt) = app.approval.take() {
+                            let _ = prompt.reply.send(choice);
+                        }
+                    }
+                    continue;
                 }
                 if app.help {
                     if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')) {
@@ -994,8 +1242,20 @@ pub fn interactive(
                             let mut form = app.provider_form.take().unwrap();
                             match app.save_provider(&form) {
                                 Ok(()) => {
-                                    app.notice("服务商已保存。输入 /models 选择模型。".into());
-                                    command_tx.send(Command::ReloadConfig)?;
+                                    let discover =
+                                        !form.fields[2].split(',').any(|m| !m.trim().is_empty());
+                                    if discover {
+                                        app.success(
+                                            "服务商已保存；也可以稍后手动添加模型。".into(),
+                                        );
+                                        app.notice("正在刷新模型列表…".into());
+                                        app.busy = true;
+                                        command_tx
+                                            .send(Command::RefreshModels(Some(form.id.clone())))?;
+                                    } else {
+                                        app.success("服务商已保存。输入 /models 选择模型。".into());
+                                        command_tx.send(Command::ReloadConfig)?;
+                                    }
                                 }
                                 Err(error) => {
                                     form.error = Some(format!("保存失败: {error:#}"));
@@ -1005,6 +1265,13 @@ pub fn interactive(
                         }
                         _ => {}
                     }
+                    continue;
+                }
+                if app.model_picker.is_some()
+                    && matches!(key.code, KeyCode::Char('r' | 'R'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    app.refresh_selected_models(&command_tx)?;
                     continue;
                 }
                 if let Some(picker) = &mut app.model_picker {
@@ -1019,22 +1286,32 @@ pub fn interactive(
                             picker.query.pop();
                             picker.selected = 0;
                         }
-                        KeyCode::Char('D') => {
+                        KeyCode::Char('D') if !app.busy => {
                             let selection = picker
                                 .filtered()
                                 .get(picker.selected)
                                 .map(|item| item.1.clone());
                             if let Some(selection) = selection {
-                                let mut config = app.config.clone();
-                                config.default = Some(selection);
-                                match config.save() {
-                                    Ok(()) => {
+                                let result = (|| -> Result<Config> {
+                                    let _guard = crate::chatgpt::lock("config")?;
+                                    let mut config = Config::load()?;
+                                    if !config
+                                        .resolve(&selection)?
+                                        .models
+                                        .contains(&selection.model)
+                                    {
+                                        anyhow::bail!("模型列表已更改，请重新选择");
+                                    }
+                                    config.default = Some(selection);
+                                    config.save()?;
+                                    Ok(config)
+                                })();
+                                match result {
+                                    Ok(config) => {
                                         app.config = config;
-                                        app.notice("已设置新会话的默认模型。".into());
+                                        app.success("已设置新会话的默认模型。".into());
                                     }
-                                    Err(error) => {
-                                        app.notice(format!("保存默认模型失败: {error:#}"))
-                                    }
+                                    Err(error) => app.error(format!("保存默认模型失败: {error:#}")),
                                 }
                             }
                         }
@@ -1046,7 +1323,7 @@ pub fn interactive(
                             picker.query.push(ch);
                             picker.selected = 0;
                         }
-                        KeyCode::Enter => {
+                        KeyCode::Enter if !app.busy => {
                             let selection = picker
                                 .filtered()
                                 .get(picker.selected)
@@ -1168,7 +1445,8 @@ pub fn interactive(
                 }
             }
             Event::Mouse(mouse)
-                if !app.help
+                if app.approval.is_none()
+                    && !app.help
                     && app.picker.is_none()
                     && app.provider_form.is_none()
                     && app.model_picker.is_none()
@@ -1216,6 +1494,95 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
         result.push(current);
     }
     result
+}
+
+// Footer details are available through /status; this row adapts to terminal width.
+fn compact_tokens(value: usize) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1000..=9999 => format!("{:.1}k", value as f64 / 1000.0),
+        10_000..=999_999 => format!("{:.0}k", value as f64 / 1000.0),
+        _ => format!("{:.1}M", value as f64 / 1_000_000.0),
+    }
+}
+
+fn clip_columns(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let n = grapheme.width();
+        if used + n > width - 3 {
+            break;
+        }
+        result.push_str(grapheme);
+        used += n;
+    }
+    result.push_str("...");
+    result
+}
+
+fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let context = match app.context_usage {
+        Some((used, window, fallback, _, _, compacted)) => {
+            let limit = window.map_or_else(|| "?".into(), compact_tokens);
+            format!(
+                "~{}/{limit}{}{}",
+                compact_tokens(used),
+                if fallback { "*" } else { "" },
+                if compacted { "+" } else { "" }
+            )
+        }
+        None => "--".into(),
+    };
+    let context = if width >= 40 {
+        format!("上下文 {context}")
+    } else {
+        context
+    };
+    let hint = if app.busy && app.cancel_turn.is_some() {
+        "Esc 停止"
+    } else if width >= 80 {
+        "/status · /help"
+    } else {
+        "/help"
+    };
+    let show_hint = (app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
+        || width >= context.width() + hint.width() + 12;
+    let hint_width = if show_hint { hint.width() + 3 } else { 0 };
+    let content_width = width.saturating_sub(hint_width);
+    let context = clip_columns(&context, content_width);
+    let remaining = content_width.saturating_sub(context.width());
+    let model = app
+        .model
+        .rsplit_once(" / ")
+        .map_or(app.model.as_str(), |(_, model)| model);
+    let model = model
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let model_width = remaining.saturating_sub(3);
+    let mut spans = vec![Span::styled(context, Style::default().fg(muted))];
+    if model_width > 3 && !model.is_empty() {
+        spans.push(Span::styled(" · ", Style::default().fg(muted)));
+        spans.push(Span::styled(
+            clip_columns(&model, model_width),
+            Style::default().fg(accent),
+        ));
+    }
+    if show_hint {
+        spans.push(Span::styled(" · ", Style::default().fg(muted)));
+        spans.push(Span::styled(hint.to_owned(), Style::default().fg(muted)));
+    }
+    Line::from(spans)
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
@@ -1283,7 +1650,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Role::User => ("●  你", accent),
             Role::Assistant => ("✳  Aster", Color::Cyan),
             Role::Tool => ("◇  工具", Color::Yellow),
-            Role::Notice => ("!  提示", Color::Red),
+            Role::ToolError => ("×  工具失败", Color::Rgb(205, 65, 65)),
+            Role::Notice => ("·  信息", Color::Rgb(52, 121, 166)),
+            Role::Status => ("◇  状态", Color::Rgb(52, 121, 166)),
+            Role::Success => ("✓  完成", Color::Rgb(35, 132, 97)),
+            Role::Warning => ("!  注意", Color::Rgb(160, 101, 0)),
+            Role::Error => ("×  错误", Color::Rgb(205, 65, 65)),
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1296,10 +1668,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
             for line in wrapped(&message.text, width) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
-                    if message.role == Role::Tool {
-                        Style::default().fg(muted)
-                    } else {
-                        Style::default()
+                    match message.role {
+                        Role::Tool => Style::default().fg(muted),
+                        Role::ToolError | Role::Error => {
+                            Style::default().fg(Color::Rgb(205, 65, 65))
+                        }
+                        _ => Style::default(),
                     },
                 )));
             }
@@ -1427,13 +1801,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         frame.set_cursor_position((inner.x + 2 + col, inner.y + row));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {} ", app.model), Style::default().fg(accent)),
-            Span::styled(
-                "  Enter 发送  ·  Ctrl+J 换行  ·  滚轮滚动  ·  /help 帮助  ·  Ctrl+C 退出",
-                Style::default().fg(muted),
-            ),
-        ])),
+        Paragraph::new(footer_line(app, layout[3].width as usize, accent, muted)),
         layout[3],
     );
     if app.input.starts_with('/')
@@ -1453,7 +1821,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 48.min(layout[1].width),
                 height,
             );
-            frame.render_widget(Clear, popup);
+            clear_popup(frame, popup);
             let visible = height.saturating_sub(2) as usize;
             let start = app.slash_selected.saturating_add(1).saturating_sub(visible);
             let lines: Vec<_> = matches
@@ -1493,14 +1861,14 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if app.help {
-        let area = centered(60, 12, area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新 ChatGPT 模型\n/settings           当前配置\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出")
+        let area = centered(60, 17, area);
+        clear_popup(frame, area);
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
         let popup = centered(58, 8, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let choices = ["Custom", "Continue with ChatGPT"];
         let mut lines = vec![Line::from("")];
         for (index, label) in choices.iter().enumerate() {
@@ -1571,11 +1939,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(form) = &app.provider_form {
         let popup = centered(76, 15, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let labels = [
             "服务商名称",
             "Base URL",
-            "模型 ID（逗号分隔）",
+            "模型 ID（可留空，自动获取）",
             "API Key（可留空）",
         ];
         let mut lines = Vec::new();
@@ -1630,16 +1998,21 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(picker) = &app.model_picker {
         let popup = centered(76, 18, area);
-        frame.render_widget(Clear, popup);
+        clear_popup(frame, popup);
         let matches = picker.filtered();
-        let visible = popup.height.saturating_sub(5) as usize;
+        let visible = popup.height.saturating_sub(6) as usize;
         let start = picker.selected.saturating_add(1).saturating_sub(visible);
         let mut lines = vec![
             Line::from(format!("搜索: {}", picker.query)),
-            Line::from(""),
+            Line::from(
+                picker
+                    .feedback
+                    .clone()
+                    .unwrap_or_else(|| "Ctrl+R 刷新所选服务商".into()),
+            ),
         ];
         if matches.is_empty() {
-            lines.push(Line::from("没有可选模型；使用 /connect 添加服务商"));
+            lines.push(Line::from("没有匹配模型；可用 Ctrl+R 刷新"));
         }
         for (index, (name, selection)) in matches.iter().enumerate().skip(start).take(visible) {
             let default = if app.config.default.as_ref() == Some(selection) {
@@ -1663,7 +2036,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "输入搜索 · ↑↓ 选择 · Enter 切换 · Shift+D 设为默认 · Esc 取消",
+            "Ctrl+R 刷新 · Enter 切换 · Shift+D 默认 · Esc 取消",
         ));
         frame.render_widget(
             Paragraph::new(lines)
@@ -1677,7 +2050,86 @@ fn draw(frame: &mut Frame, app: &mut App) {
             popup,
         );
     }
+    if let Some(approval) = &app.approval {
+        let popup = centered(90, 20, area);
+        clear_popup(frame, popup);
+        if popup.width < 44 || popup.height < 10 {
+            frame.render_widget(
+                Paragraph::new("终端过小，请放大至 44×10 后审批；Esc 停止")
+                    .style(Style::default().bg(popup_bg).fg(popup_fg))
+                    .wrap(Wrap { trim: false }),
+                popup,
+            );
+            return;
+        }
+        let block = Block::default()
+            .title(" 工具操作确认 ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).split(inner);
+        let warning = if approval.request.tool == "bash" {
+            match approval.request.shell_sandbox {
+                runtime::ShellSandbox::Off => "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。",
+                runtime::ShellSandbox::Restricted { network: false } => "\n命令沙箱：限制目录，禁用 IP 网络；授权目录中的 Unix 套接字仍可能连接宿主机服务。",
+                runtime::ShellSandbox::Restricted { network: true } => "\n命令沙箱：限制目录，允许 IP 网络。",
+            }
+        } else {
+            ""
+        };
+        let details = format!(
+            "工具: {}\n工作目录: {}{warning}\n参数:\n{}",
+            approval.request.tool,
+            approval.request.cwd.display(),
+            serde_json::to_string_pretty(&approval.request.arguments).unwrap_or_default()
+        );
+        frame.render_widget(
+            Paragraph::new(details)
+                .style(Style::default().bg(popup_bg).fg(popup_fg))
+                .wrap(Wrap { trim: false })
+                .scroll((approval.scroll, 0)),
+            parts[0],
+        );
+        let choices = ["1 仅允许本次", "2 本会话允许完全相同的操作", "3 拒绝"];
+        let mut lines = vec![Line::from(
+            "PgUp/PgDn 查看详情 · ↑↓ 选择 · Enter 确认 · Esc 停止",
+        )];
+        for (index, choice) in choices.iter().enumerate() {
+            lines.push(Line::styled(
+                format!(
+                    "{} {choice}",
+                    if index == approval.selected {
+                        "›"
+                    } else {
+                        " "
+                    }
+                ),
+                if index == approval.selected {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(popup_fg)
+                },
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().bg(popup_bg).fg(popup_fg)),
+            parts[1],
+        );
+    }
 }
+// A wide character in the background can start just before the popup and
+// occupy its first column. Clear a small gutter as well, so buffer diffing
+// cannot skip the popup border as the trailing half of that character.
+fn clear_popup(frame: &mut Frame, popup: Rect) {
+    let left = popup.x.saturating_sub(2).max(frame.area().x);
+    frame.render_widget(
+        Clear,
+        Rect::new(left, popup.y, popup.width + popup.x - left, popup.height),
+    );
+}
+
 fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -1693,6 +2145,237 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn blank_model_field_preserves_existing_models_until_discovery_succeeds() {
+        let existing = Provider {
+            id: "p".into(),
+            name: "p".into(),
+            base_url: "https://example.com/v1".into(),
+            models: vec!["manual".into(), "saved".into()],
+            model_labels: Default::default(),
+            model_context_windows: Default::default(),
+            has_key: false,
+            kind: providers::ProviderKind::Custom,
+        };
+        assert_eq!(
+            provider_form_models(" , ", Some(&existing)),
+            vec!["manual", "saved"]
+        );
+        assert!(provider_form_models("", None).is_empty());
+        assert_eq!(
+            provider_form_models("one, two", Some(&existing)),
+            vec!["one", "two"]
+        );
+    }
+
+    #[test]
+    fn model_picker_refresh_targets_selected_provider_and_preserves_selection() {
+        let provider = |id: &str, model: &str| Provider {
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://example.com/v1".into(),
+            models: vec![model.into()],
+            model_labels: Default::default(),
+            model_context_windows: Default::default(),
+            has_key: false,
+            kind: providers::ProviderKind::Custom,
+        };
+        let config = Config {
+            providers: vec![provider("one", "m1"), provider("two", "m2")],
+            default: Some(Selection {
+                provider_id: "one".into(),
+                model: "m1".into(),
+            }),
+        };
+        let mut app = App {
+            model: "one / m1".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: config.clone(),
+            provider_form: None,
+            model_picker: Some(ModelPicker {
+                items: model_items(&config),
+                selected: 1,
+                query: String::new(),
+                feedback: None,
+            }),
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            context_usage: None,
+            approval: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let visible: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(visible.contains("Ctrl+R"));
+        let (sender, receiver) = mpsc::channel();
+        app.refresh_selected_models(&sender).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Command::RefreshModels(Some(id)) if id == "two")
+        );
+        assert!(app.busy);
+        let mut refreshed = config.clone();
+        refreshed.providers[1].models.push("m3".into());
+        app.receive(UiEvent::ModelsRefreshed(Ok((refreshed, "updated".into()))));
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.filtered().len(), 3);
+        assert_eq!(picker.filtered()[picker.selected].1.model, "m2");
+        assert_eq!(app.config.default, config.default);
+        assert_eq!(app.model, "one / m1");
+        assert!(!app.busy);
+        assert_eq!(picker.feedback.as_deref(), Some("updated"));
+        app.config.providers[1]
+            .model_labels
+            .insert("m2".into(), "Friendly name".into());
+        let picker = app.model_picker.as_mut().unwrap();
+        picker.items = model_items(&app.config);
+        picker.query = "m2".into();
+        assert_eq!(picker.filtered().len(), 1);
+        assert!(picker.filtered()[0].0.contains("Friendly name (m2)"));
+        app.receive(UiEvent::ModelsRefreshed(Err("network unavailable".into())));
+        assert_eq!(app.config.providers[1].models, vec!["m2", "m3"]);
+        assert!(app
+            .model_picker
+            .as_ref()
+            .unwrap()
+            .feedback
+            .as_ref()
+            .unwrap()
+            .contains("network unavailable"));
+        app.model_picker = None;
+        app.input = "/refresh-models two".into();
+        app.submit(&sender).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(), Command::RefreshModels(Some(id)) if id == "two")
+        );
+    }
+
+    #[test]
+    fn footer_adapts_to_width_and_status_preserves_full_details() {
+        let model = "ChatGPT (example) / 模型👩‍💻-very-long-name-for-testing";
+        let mut app = App {
+            model: model.into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            approval: None,
+            context_usage: Some((12_345, Some(32_768), true, Some(4567), Some(890), true)),
+        };
+        for width in 1..=120 {
+            let line = footer_line(&app, width, Color::Cyan, Color::Gray);
+            assert!(line.width() <= width, "footer overflows {width}: {line:?}");
+            let mut terminal = Terminal::new(TestBackend::new(width as u16, 3)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    f.render_widget(Paragraph::new(line), Rect::new(0, 1, area.width, 1));
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for col in 0..width as u16 {
+                assert_eq!(buffer[(col, 0)].symbol(), " ");
+                assert_eq!(buffer[(col, 2)].symbol(), " ");
+            }
+        }
+        let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
+        assert!(wide.contains("~12k/33k*+"));
+        assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
+        assert!(wide.contains("/status"));
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        app.busy = true;
+        app.cancel_turn = Some(cancel);
+        let busy = footer_line(&app, 30, Color::Cyan, Color::Gray).to_string();
+        assert!(busy.contains("Esc 停止"));
+        app.busy = false;
+        app.cancel_turn = None;
+        let (sender, _receiver) = mpsc::channel();
+        app.input = "/status".into();
+        app.submit(&sender).unwrap();
+        assert!(matches!(app.messages.last().unwrap().role, Role::Status));
+        let details = &app.messages.last().unwrap().text;
+        assert!(details.contains(model));
+        assert!(details.contains("12345"));
+        assert!(details.contains("32768"));
+        assert!(details.contains("保守压缩阈值"));
+        assert!(details.contains("4567"));
+        assert!(details.contains("890"));
+        assert!(details.contains("已压缩"));
+    }
+
+    #[test]
+    fn popup_border_covers_wide_characters_from_chat() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let popup = centered(45, 10, Rect::new(0, 0, 100, 24));
+        // The character starting immediately left of the popup spans its first column.
+        let mut background = " ".repeat((popup.x - 1) as usize);
+        background.push_str("你后面的文字");
+        background = vec![background; 24].join("\n");
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(background.as_str()), frame.area()))
+            .unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new(background.as_str()), frame.area());
+                clear_popup(frame, popup);
+                frame.render_widget(Block::default().borders(Borders::ALL), popup);
+            })
+            .unwrap();
+        for row in popup.y..popup.y + popup.height {
+            let expected = if row == popup.y {
+                "┌"
+            } else if row == popup.y + popup.height - 1 {
+                "└"
+            } else {
+                "│"
+            };
+            assert_eq!(
+                terminal.backend().buffer()[(popup.x, row)].symbol(),
+                expected
+            );
+        }
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(background.as_str()), frame.area()))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(popup.x - 1, popup.y)].symbol(),
+            "你"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(popup.x + 1, popup.y)].symbol(),
+            "后"
+        );
+    }
 
     #[test]
     fn recognizes_multiline_keys_without_changing_plain_enter() {
@@ -1734,6 +2417,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
             provider_form: Some(ProviderForm {
                 id: "id".into(),
                 fields: [
@@ -1805,6 +2490,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         app.open_sessions().unwrap();
         let picker = app.picker.as_mut().unwrap();
@@ -1841,6 +2528,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = terminal
@@ -1873,6 +2562,85 @@ mod tests {
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
         let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
+        let original_screen = terminal.backend().buffer().clone();
+        let (reply, mut response) = tokio::sync::oneshot::channel();
+        app.receive(UiEvent::Approval(
+            runtime::ApprovalRequest {
+                cwd: PathBuf::from("/project"),
+                tool: "write".into(),
+                shell_sandbox: runtime::ShellSandbox::Off,
+                arguments: serde_json::json!({"path": "output.txt", "content": "example 静夜思\n床前明月光，疑是地上霜。"}),
+            },
+            reply,
+        ));
+        assert_eq!(app.approval.as_ref().unwrap().selected, 2);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let approval_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(approval_screen.contains("output.txt"));
+        assert!(approval_screen.contains("example"));
+        for (width, height) in [(44, 10), (80, 24), (120, 30), (12, 5)] {
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            small.draw(|f| draw(f, &mut app)).unwrap();
+            if width >= 44 && height >= 10 {
+                let popup = centered(90, 20, Rect::new(0, 0, width, height));
+                let buffer = small.backend().buffer();
+                assert_eq!(buffer[(popup.x, popup.y)].symbol(), "┌");
+                assert_eq!(buffer[(popup.x + popup.width - 1, popup.y)].symbol(), "┐");
+                assert_eq!(buffer[(popup.x, popup.y + popup.height - 1)].symbol(), "└");
+                assert_eq!(
+                    buffer[(popup.x + popup.width - 1, popup.y + popup.height - 1)].symbol(),
+                    "┘"
+                );
+            }
+        }
+        app.approval.as_mut().unwrap().scroll = 2;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        app.approval = None;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let restored = terminal.backend().buffer();
+        let changed: Vec<_> = restored
+            .content()
+            .iter()
+            .zip(original_screen.content())
+            .enumerate()
+            .filter(|(_, (a, b))| a.symbol() != b.symbol())
+            .map(|(i, (a, b))| (i % 80, i / 80, a.symbol().to_owned(), b.symbol().to_owned()))
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "screen contents not restored: {changed:?}"
+        );
+        assert!(matches!(
+            response.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        let (reply, _response) = tokio::sync::oneshot::channel();
+        app.receive(UiEvent::Approval(
+            runtime::ApprovalRequest {
+                cwd: PathBuf::from("/project"),
+                tool: "bash".into(),
+                shell_sandbox: runtime::ShellSandbox::Off,
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+            reply,
+        ));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let shell_screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(shell_screen.contains("bash"));
+        assert!(shell_screen.contains('警'));
+        app.approval = None;
         for (width, height) in [(30, 12), (12, 5)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|f| draw(f, &mut app)).unwrap();
@@ -1958,6 +2726,79 @@ mod tests {
     }
 
     #[test]
+    fn system_messages_and_tool_errors_have_distinct_labels_and_colors() {
+        let mut app = App {
+            model: "test".into(),
+            cwd: "project".into(),
+            messages: vec![],
+            input: String::new(),
+            cursor: 0,
+            busy: false,
+            scroll: ScrollState::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            context_usage: None,
+            approval: None,
+        };
+        app.notice("ordinary information".into());
+        app.status("current state".into());
+        app.success("operation complete".into());
+        app.warning("attention needed".into());
+        app.receive(UiEvent::Finished(Err("request failed".into())));
+        app.receive(UiEvent::ToolStart {
+            name: "read".into(),
+            arguments: "file".into(),
+        });
+        app.receive(UiEvent::ToolEnd {
+            error: true,
+            output: "tool failed".into(),
+        });
+        assert!(matches!(app.messages.last().unwrap().role, Role::ToolError));
+        let mut terminal = Terminal::new(TestBackend::new(80, 32)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let cells = terminal.backend().buffer().content();
+        let visible = cells.iter().map(|c| c.symbol()).collect::<String>();
+        let compact = visible.replace(' ', "");
+        for label in ["信息", "状态", "完成", "注意", "错误", "工具失败"] {
+            assert!(compact.contains(label), "missing {label}");
+        }
+        assert!(!visible.contains("!  提示"));
+        for (symbol, color) in [
+            ("信", Color::Rgb(52, 121, 166)),
+            ("注", Color::Rgb(160, 101, 0)),
+            ("错", Color::Rgb(205, 65, 65)),
+        ] {
+            assert!(
+                cells
+                    .iter()
+                    .any(|cell| cell.symbol() == symbol && cell.fg == color),
+                "missing styled {symbol}"
+            );
+        }
+        let mut session = storage::session::Session::new(PathBuf::from("."));
+        session.messages.push(domain::Message::ToolResult {
+            result: domain::ToolResult {
+                call_id: "call".into(),
+                output: "failed".into(),
+                is_error: true,
+            },
+        });
+        assert!(matches!(
+            session_messages(&session)[0].role,
+            Role::ToolError
+        ));
+    }
+
+    #[test]
     fn displays_streamed_text_and_tool_results() {
         let mut app = App {
             model: "test".into(),
@@ -1978,6 +2819,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         app.receive(UiEvent::Delta("你".into()));
         app.receive(UiEvent::Delta("好".into()));
@@ -2020,6 +2863,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         app.receive(UiEvent::Delta("- **阅读".into()));
         app.receive(UiEvent::Delta("代码**：说明".into()));
@@ -2058,6 +2903,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let screen = |terminal: &Terminal<TestBackend>| {
@@ -2111,6 +2958,8 @@ mod tests {
             slash_selected: 0,
             connect_picker: None,
             cancel_turn: None,
+            context_usage: None,
+            approval: None,
         };
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         handle_mouse(&mut app, MouseEventKind::ScrollUp);

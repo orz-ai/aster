@@ -26,8 +26,16 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub output: AssistantMessage,
+    #[serde(default)]
+    pub usage: Option<ModelUsage>,
     /// Whether text was already delivered through the output handler.
     pub streamed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +92,20 @@ pub enum BackendError {
     Request(String),
     #[error("backend is not configured: {0}")]
     NotConfigured(String),
+    #[error("model context window exceeded")]
+    ContextLimit,
+    #[error("model request timed out: {0}")]
+    Timeout(String),
+    #[error("model rate limit (HTTP {status}): {detail}")]
+    RateLimited { status: u16, detail: String },
+    #[error("model authentication or permission denied (HTTP {status})")]
+    Authentication { status: u16 },
+    #[error("model server error (HTTP {status}): {detail}")]
+    Server { status: u16, detail: String },
+    #[error("model network error: {0}")]
+    Network(String),
+    #[error("model request rejected (HTTP {status})")]
+    Http { status: u16 },
 }
 
 #[async_trait]

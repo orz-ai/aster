@@ -1,7 +1,8 @@
+use crate::FileAccess;
 use anyhow::{bail, Context, Result};
 use domain::ToolDefinition;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 pub(crate) fn shell_description() -> &'static str {
@@ -54,90 +55,377 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string argument: {key}"))
 }
 
-fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
+pub async fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
+    let access = FileAccess::new(cwd, &[], &[])?;
+    execute_with_access(&access, cwd, name, args, ShellSandbox::Off).await
+}
+
+pub(crate) fn check_file_access(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+) -> Result<()> {
+    match name {
+        "read" => access.check(cwd, string(args, "path")?, true, false),
+        "write" => access.check(cwd, string(args, "path")?, false, true),
+        "edit" => access.check(cwd, string(args, "path")?, true, true),
+        _ => Ok(()),
     }
 }
 
-pub async fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
-    match name {
-        "read" => {
-            let path = resolve(cwd, string(args, "path")?);
-            let data = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            if data.len() > 100_000 {
-                bail!("file exceeds 100 KB; use a shell command to read a smaller part");
-            }
-            Ok(data)
+/// Optional OS isolation for shell commands. The network namespace blocks IP networking;
+/// explicitly mounted Unix sockets can still provide access to host services.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellSandbox {
+    #[default]
+    Off,
+    Restricted {
+        network: bool,
+    },
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_command(
+    access: &FileAccess,
+    cwd: &Path,
+    command: &str,
+    network: bool,
+) -> Result<tokio::process::Command> {
+    use std::os::unix::fs::MetadataExt;
+    let binary = Path::new("/usr/bin/bwrap");
+    let metadata = std::fs::metadata(binary)
+        .context("restricted mode requires /usr/bin/bwrap (bubblewrap)")?;
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || !metadata.is_file() {
+        bail!("bubblewrap must be a root-owned executable that is not group/world writable");
+    }
+    let cwd = std::fs::canonicalize(cwd).context("cannot resolve sandbox working directory")?;
+    let roots = access.sandbox_roots();
+    if !roots.iter().any(|(root, _)| cwd.starts_with(root)) {
+        bail!("sandbox working directory is outside the configured directory roots");
+    }
+    let mut c = tokio::process::Command::new(binary);
+    c.args([
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]);
+    if !network {
+        c.arg("--unshare-net");
+    }
+    // A minimal runtime, rather than mounting the host's home, /run, or /etc.
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(path).exists() {
+            c.args(["--ro-bind", path, path]);
         }
-        "write" => {
-            let path = resolve(cwd, string(args, "path")?);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+    }
+    c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    if network {
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/ssl",
+        ] {
+            if Path::new(path).exists() {
+                c.args(["--ro-bind", path, path]);
             }
-            std::fs::write(&path, string(args, "content")?)
-                .with_context(|| format!("write {}", path.display()))?;
-            Ok(format!("Wrote {}", path.display()))
+        }
+    }
+    for (root, write) in roots {
+        // Avoid replacing the runtime, pseudo-filesystems or the entire sandbox root.
+        if [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/etc",
+        ]
+        .iter()
+        .any(|p| root == Path::new(p) || root.starts_with(p) || Path::new(p).starts_with(&root))
+            || root == Path::new("/")
+        {
+            bail!(
+                "sandbox root conflicts with a system directory: {}",
+                root.display()
+            );
+        }
+        if std::fs::canonicalize(&root).ok().as_ref() != Some(&root) {
+            bail!(
+                "sandbox root changed since configuration: {}",
+                root.display()
+            );
+        }
+        c.arg(if write { "--bind" } else { "--ro-bind" })
+            .arg(&root)
+            .arg(&root);
+    }
+    c.args([
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/local/bin:/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--chdir",
+    ])
+    .arg(cwd)
+    .args(["--", "/bin/sh", "-c", command]);
+    Ok(c)
+}
+
+pub(crate) async fn execute_with_access(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    sandbox: ShellSandbox,
+) -> Result<String> {
+    let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+    execute_cancellable(access, cwd, name, args, sandbox, &mut cancel).await
+}
+
+pub(crate) async fn execute_cancellable(
+    access: &FileAccess,
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    sandbox: ShellSandbox,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<String> {
+    match name {
+        "read" => access.read(cwd, string(args, "path")?),
+        "write" => {
+            let path = string(args, "path")?;
+            access.write(cwd, path, string(args, "content")?)?;
+            Ok(format!("Wrote {path}"))
         }
         "edit" => {
-            let path = resolve(cwd, string(args, "path")?);
-            let before = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            let old = string(args, "old_text")?;
-            if old.is_empty() || before.matches(old).count() != 1 {
-                bail!("old_text must be nonempty and match exactly once");
-            }
-            std::fs::write(&path, before.replacen(old, string(args, "new_text")?, 1))?;
-            Ok(format!("Updated {}", path.display()))
+            let path = string(args, "path")?;
+            access.edit(
+                cwd,
+                path,
+                string(args, "old_text")?,
+                string(args, "new_text")?,
+            )?;
+            Ok(format!("Updated {path}"))
         }
         "bash" => {
             let command = string(args, "command")?;
-            #[cfg(windows)]
-            let mut process = {
-                let mut c = tokio::process::Command::new("powershell.exe");
-                c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-                c
-            };
-            #[cfg(not(windows))]
-            let mut process = {
-                let mut c = tokio::process::Command::new("sh");
-                c.args(["-c", command]);
-                c
-            };
-            process.current_dir(cwd).kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(120), process.output())
-                .await
-                .context("command timed out after 120 seconds")??;
-            let mut text = format!(
-                "exit code: {}\n{}{}",
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "terminated".into(), |n| n.to_string()),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            if text.len() > 100_000 {
-                let mut end = 100_000;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+            let mut process = match sandbox {
+                ShellSandbox::Off => {
+                    #[cfg(windows)]
+                    let mut c = {
+                        let mut c = tokio::process::Command::new("powershell.exe");
+                        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+                        c
+                    };
+                    #[cfg(not(windows))]
+                    let mut c = {
+                        let mut c = tokio::process::Command::new("sh");
+                        c.args(["-c", command]);
+                        c
+                    };
+                    c.current_dir(cwd);
+                    c
                 }
-                text.truncate(end);
-                text.push_str("\n[output truncated]");
+                ShellSandbox::Restricted { network } => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        sandbox_command(access, cwd, command, network)?
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = network;
+                        bail!("restricted shell sandbox is only supported on Linux");
+                    }
+                }
+            };
+            process
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            process.process_group(0);
+            let child = process.spawn().context("failed to start command")?;
+            let pid = child.id().context("command process ID unavailable")?;
+            #[cfg(unix)]
+            let mut guard = ProcessGroupGuard(Some(pid));
+            let output = child.wait_with_output();
+            tokio::pin!(output);
+            let timeout = tokio::time::sleep(Duration::from_secs(120));
+            tokio::pin!(timeout);
+            let stopped = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel) => Some("interrupted"),
+                _ = &mut timeout => Some("timed out after 120 seconds"),
+                result = &mut output => {
+                    #[cfg(unix)] { guard.0 = None; }
+                    let output = result?; return Ok(format_output(output));
+                }
+            };
+            let reason = stopped.unwrap();
+            let cleanup = terminate_process_tree(pid).await;
+            let reaped = tokio::time::timeout(Duration::from_secs(3), &mut output).await;
+            #[cfg(unix)]
+            {
+                guard.0 = None;
             }
-            Ok(text)
+            let detail = match (cleanup, reaped) {
+                (Ok(()), Ok(Ok(_))) => "process group terminated; detached background processes cannot be verified".to_owned(),
+                (cleanup, reaped) => format!("WARNING: unable to confirm all background tasks stopped (cleanup: {}; wait: {})", cleanup.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()), if matches!(reaped, Ok(Ok(_))) { "ok" } else { "failed or timed out" }),
+            };
+            bail!("Command {reason} (PID {pid}): {detail}");
         }
         _ => bail!("unknown tool: {name}"),
     }
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<u32>);
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_process_tree(pid: u32) -> Result<()> {
+    let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn terminate_process_tree(pid: u32) -> Result<()> {
+    let status = tokio::process::Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .context("could not run taskkill")?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("taskkill failed: {status}")
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn terminate_process_tree(_: u32) -> Result<()> {
+    bail!("process-tree cleanup unsupported on this platform")
+}
+
+fn format_output(output: std::process::Output) -> String {
+    let mut text = format!(
+        "exit code: {}\n{}{}",
+        output
+            .status
+            .code()
+            .map_or_else(|| "terminated".into(), |n| n.to_string()),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.len() > 100_000 {
+        let mut end = 100_000;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n[output truncated]");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
+    async fn restricted_shell_enforces_filesystem_and_network() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join(format!("aster-sandbox-test-{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        let access = FileAccess::new(&work, &[], &[]).unwrap();
+        let script = format!("echo ok > result; test ! -e '{}/secret'; test ! -w /usr; python3 -c 'import socket; s=socket.socket(); s.settimeout(1); assert s.connect_ex((\"1.1.1.1\",80)) != 0'", outside.display());
+        let result = execute_with_access(
+            &access,
+            &work,
+            "bash",
+            &json!({"command":script}),
+            ShellSandbox::Restricted { network: false },
+        )
+        .await
+        .unwrap();
+        assert!(result.starts_with("exit code: 0"), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("result")).unwrap(),
+            "ok\n"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connect = format!(
+            "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\",{port}),1)' "
+        );
+        let blocked = execute_with_access(
+            &access,
+            &work,
+            "bash",
+            &json!({"command":connect}),
+            ShellSandbox::Restricted { network: false },
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.starts_with("exit code: 0"), "{blocked}");
+        let allowed = execute_with_access(
+            &access,
+            &work,
+            "bash",
+            &json!({"command":connect}),
+            ShellSandbox::Restricted { network: true },
+        )
+        .await
+        .unwrap();
+        assert!(allowed.starts_with("exit code: 0"), "{allowed}");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[tokio::test]
     async fn edit_requires_a_unique_match() {
         let dir = std::env::temp_dir().join(format!("aster-tools-{}", uuid::Uuid::new_v4()));

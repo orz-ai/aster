@@ -27,6 +27,14 @@ pub enum HarnessEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
     TextDelta(String),
+    ContextUsage {
+        estimated_tokens: usize,
+        window: Option<usize>,
+        window_is_fallback: bool,
+        last_input_tokens: Option<u64>,
+        last_output_tokens: Option<u64>,
+        compacted: bool,
+    },
     AssistantMessage {
         text: String,
         streamed: bool,

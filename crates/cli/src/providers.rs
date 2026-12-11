@@ -10,6 +10,8 @@ pub struct Provider {
     pub models: Vec<String>,
     #[serde(default)]
     pub model_labels: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub model_context_windows: std::collections::HashMap<String, usize>,
     pub has_key: bool,
     #[serde(default)]
     pub kind: ProviderKind,
@@ -82,6 +84,40 @@ impl Config {
         }
         Ok(())
     }
+    pub fn catalog_provider_id(
+        &self,
+        active: Option<&Selection>,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        if let Some(name) = requested {
+            let mut found = self
+                .providers
+                .iter()
+                .filter(|p| p.id == name || p.name == name);
+            let provider = found
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("找不到服务商: {name}"))?;
+            if found.next().is_some() {
+                bail!("服务商名称不唯一，请使用服务商 ID");
+            }
+            return Ok(provider.id.clone());
+        }
+        if let Some(selection) = active.or(self.default.as_ref()) {
+            return Ok(selection.provider_id.clone());
+        }
+        if self.providers.len() == 1 {
+            return Ok(self.providers[0].id.clone());
+        }
+        bail!("请先选择模型，或使用 /refresh-models 服务商名称")
+    }
+    pub fn context_window(&self, selection: &Selection) -> Option<usize> {
+        self.resolve(selection)
+            .ok()?
+            .model_context_windows
+            .get(&selection.model)
+            .copied()
+            .filter(|n| *n >= 1024)
+    }
     pub fn resolve(&self, selection: &Selection) -> Result<&Provider> {
         let provider = self
             .providers
@@ -109,8 +145,8 @@ pub fn validate(provider: &Provider) -> Result<()> {
     {
         bail!("Base URL 必须是 HTTP(S) 地址，且不能包含账号、密码、查询参数或片段");
     }
-    if provider.models.is_empty() || provider.models.iter().any(|m| m.trim().is_empty()) {
-        bail!("至少需要一个模型 ID");
+    if provider.models.iter().any(|m| m.trim().is_empty()) {
+        bail!("模型 ID 不能为空");
     }
     Ok(())
 }
@@ -347,6 +383,7 @@ mod tests {
                 base_url: "https://example.com/v1".into(),
                 models: vec!["m".into()],
                 model_labels: Default::default(),
+                model_context_windows: [("m".to_owned(), 128_000)].into_iter().collect(),
                 has_key: true,
                 kind: ProviderKind::Custom,
             }],
@@ -356,7 +393,19 @@ mod tests {
             }),
         };
         config.save_to(&path).unwrap();
-        assert_eq!(Config::load_from(&path).unwrap().default, config.default);
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.default, config.default);
+        assert_eq!(
+            loaded.context_window(loaded.default.as_ref().unwrap()),
+            Some(128_000)
+        );
+        assert_eq!(
+            loaded.context_window(&Selection {
+                provider_id: "test".into(),
+                model: "unknown".into()
+            }),
+            None
+        );
         assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
         std::fs::remove_dir_all(dir).unwrap();
     }

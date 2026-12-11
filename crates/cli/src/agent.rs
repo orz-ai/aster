@@ -19,6 +19,7 @@ pub struct Agent {
     config: Config,
     selection: Option<Selection>,
     selection_error: Option<String>,
+    context_window_override: Option<usize>,
 }
 
 impl Agent {
@@ -75,6 +76,7 @@ impl Agent {
             config,
             selection,
             selection_error,
+            context_window_override: None,
         })
     }
 
@@ -104,6 +106,40 @@ impl Agent {
     pub fn set_ui(&mut self, sender: Sender<UiEvent>) {
         self.inner
             .set_event_handler(terminal_events(false, Some(sender)));
+    }
+    pub fn set_approval_policy(&mut self, policy: runtime::ApprovalPolicy) {
+        self.inner.set_approval_policy(policy);
+    }
+    pub fn set_context_window(&mut self, tokens: Option<usize>) {
+        self.context_window_override = tokens;
+        let metadata = self
+            .selection
+            .as_ref()
+            .and_then(|s| self.config.context_window(s));
+        self.inner.set_context_window(tokens.or(metadata));
+    }
+    pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
+        self.inner.set_shell_sandbox(sandbox);
+    }
+    pub fn set_file_access(&mut self, access: runtime::FileAccess) {
+        self.inner.set_file_access(access);
+    }
+    pub fn set_approval_handler(&mut self, handler: runtime::ApprovalHandler) {
+        self.inner.set_approval_handler(handler);
+    }
+    pub fn catalog_provider_id(&self, requested: Option<&str>) -> Result<String> {
+        self.config
+            .catalog_provider_id(self.selection.as_ref(), requested)
+    }
+    pub fn reload_model_catalog(&mut self) -> Result<()> {
+        self.config = Config::load()?;
+        let metadata = self
+            .selection
+            .as_ref()
+            .and_then(|s| self.config.context_window(s));
+        self.inner
+            .update_model_context_window(self.context_window_override.or(metadata));
+        Ok(())
     }
     pub fn model(&self) -> &str {
         &self.model
@@ -141,6 +177,7 @@ impl Agent {
             let provider = OpenAiProvider::from_env(None)?;
             self.model = provider.model().to_owned();
             self.inner.set_untracked_provider(Arc::new(provider));
+            self.inner.set_context_window(self.context_window_override);
             self.selection = None;
             self.selection_error = None;
         }
@@ -164,6 +201,10 @@ impl Agent {
         let provider = provider_for(&self.config, &selection)?;
         self.inner
             .set_provider(provider, serde_json::to_value(&selection)?)?;
+        self.inner.set_context_window(
+            self.context_window_override
+                .or_else(|| self.config.context_window(&selection)),
+        );
         self.model = format!(
             "{} / {}",
             self.config.resolve(&selection)?.name,
@@ -204,6 +245,25 @@ pub(crate) fn provider_for(
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
     Arc::new(move |event| match event {
+        AgentEvent::ContextUsage {
+            estimated_tokens,
+            window,
+            window_is_fallback,
+            last_input_tokens,
+            last_output_tokens,
+            compacted,
+        } => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::ContextUsage(
+                    estimated_tokens,
+                    window,
+                    window_is_fallback,
+                    last_input_tokens,
+                    last_output_tokens,
+                    compacted,
+                ));
+            }
+        }
         AgentEvent::TextDelta(text) => {
             if let Some(ui) = &ui {
                 let _ = ui.send(UiEvent::Delta(text));
