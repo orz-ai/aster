@@ -139,7 +139,7 @@ cargo run --locked -p cli -- ui     # Desktop scaffold
 Every push to `main` builds the default CLI for Linux x64, Windows x64,
 macOS Intel, and macOS Apple Silicon. After all four builds pass, GitHub
 Actions publishes their archives and SHA-256 checksums to a GitHub Release
-named `build-<commit-sha>`. Re-running the workflow updates the same release.
+named `Aster v1.0.0` with the tag `v1.0.0`. Archives are named `Aster-v1.0.0-<target>`. Each successful build updates the tag and assets to the latest `main` commit.
 These builds are not code-signed or notarized.
 
 To build and package locally on a matching host, install Python 3 and the Rust

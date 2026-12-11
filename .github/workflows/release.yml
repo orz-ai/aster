@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.sha }}
+  group: release-v1.0.0
   cancel-in-progress: false
 
 jobs:
@@ -35,8 +35,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+      - name: Verify release publishing logic
+        if: runner.os == 'Linux'
+        run: python -m unittest scripts.test_release -v
       - name: Build and package
-        run: python scripts/package.py --target ${{ matrix.target }} --version build-${{ github.sha }}
+        run: python scripts/package.py --target ${{ matrix.target }} --version v1.0.0
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.target }}
@@ -58,7 +61,7 @@ jobs:
           merge-multiple: true
       - name: Create checksums
         working-directory: dist
-        run: sha256sum aster-* > SHA256SUMS.txt
+        run: sha256sum Aster-* > SHA256SUMS.txt
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,8 +70,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="build-${RELEASE_SHA}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$RELEASE_SHA" --title "Build ${RELEASE_SHA:0:12}" --generate-notes --latest=false
+          tag="v1.0.0"
+          main_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$main_sha" != "$RELEASE_SHA" ]; then
+            echo "Skipping an outdated main build ($RELEASE_SHA); current main is $main_sha."
+            exit 0
           fi
-          gh release upload "$tag" dist/* --clobber
+          if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${tag}" \
+              -f sha="$RELEASE_SHA" -F force=true >/dev/null
+          fi
+          notes_file="$(mktemp)"
+          printf 'Automated build from main commit %s.\n' "$RELEASE_SHA" > "$notes_file"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --title "Aster $tag" --notes-file "$notes_file" --latest
+          else
+            gh release create "$tag" dist/* --target "$RELEASE_SHA" \
+              --title "Aster $tag" --notes-file "$notes_file" --latest
+          fi
+          rm -f "$notes_file"

@@ -140,8 +140,8 @@ cargo run --locked -p cli -- ui     # 桌面应用骨架
 
 每次推送到 `main`，GitHub Actions 会分别构建 Linux x64、Windows x64、
 macOS Intel 和 macOS Apple Silicon 的默认 CLI。四个平台全部构建成功后，
-工作流会将压缩包和 SHA-256 校验文件发布到名为 `build-<提交 SHA>` 的
-GitHub Release。重新运行工作流会更新同一个 Release。这些构建没有代码签名或公证。
+工作流会将压缩包和 SHA-256 校验文件发布到名为 `Aster v1.0.0`、标签为 `v1.0.0` 的
+GitHub Release。压缩包命名为 `Aster-v1.0.0-<目标平台>`；每次成功构建会将标签和文件更新到最新的 `main` 提交。这些构建没有代码签名或公证。
 
 如需在对应平台本地打包，请安装 Python 3 和相应 Rust target，然后运行
 `python scripts/package.py --target <Rust target triple> --version <版本标识>`。
