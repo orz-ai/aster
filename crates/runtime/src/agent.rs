@@ -554,8 +554,40 @@ impl CodingAgent {
                                 )
                                 .await;
                                 if *cancel.borrow() {
-                                    let detail = result.as_ref().err().map(|e| format!("{e:#}"));
-                                    self.interrupt_pending(&calls, index, true, detail.as_deref())?;
+                                    match result {
+                                        Ok(output) => {
+                                            (self.on_event)(AgentEvent::ToolEnd {
+                                                id: id.clone(),
+                                                name: name.clone(),
+                                                error: false,
+                                                output: output.clone(),
+                                            });
+                                            self.record_message(Message::ToolResult {
+                                                result: ToolResult {
+                                                    call_id: id.clone(),
+                                                    output,
+                                                    is_error: false,
+                                                },
+                                            })?;
+                                            if index + 1 < calls.len() {
+                                                self.interrupt_pending(
+                                                    &calls,
+                                                    index + 1,
+                                                    false,
+                                                    None,
+                                                )?;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let detail = format!("{error:#}");
+                                            self.interrupt_pending(
+                                                &calls,
+                                                index,
+                                                true,
+                                                Some(&detail),
+                                            )?;
+                                        }
+                                    }
                                     return Ok(false);
                                 }
                                 result
