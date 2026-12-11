@@ -16,6 +16,9 @@
 
 [Get started](#getting-started) · [Usage](#usage) · [Commands](#terminal-commands) · [Development](#development)
 
+
+<img src="aster.webp" alt="Aster on Windows, Linux, and macOS" width="100%">
+
 </div>
 
 ---
