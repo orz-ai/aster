@@ -2106,10 +2106,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。"
                 }
                 runtime::ShellSandbox::Restricted { network: false } => {
-                    "\n命令沙箱：禁用 IP 和 Unix 套接字；硬链接仍可能影响目录外文件。"
+                    "\n命令沙箱：宿主目录只读，仅临时目录可写；禁用网络和 Unix 套接字。目录内硬链接内容仍可读取。"
                 }
                 runtime::ShellSandbox::Restricted { network: true } => {
-                    "\n命令沙箱：允许网络及 Unix 套接字；硬链接仍可能影响目录外文件。"
+                    "\n命令沙箱：宿主目录只读，仅临时目录可写；允许 IP 网络，禁用 Unix 套接字。目录内硬链接内容仍可读取。"
                 }
             }
         } else {

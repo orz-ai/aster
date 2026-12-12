@@ -74,8 +74,8 @@ pub(crate) fn check_file_access(
     }
 }
 
-/// Optional OS isolation for shell commands. Offline restricted mode also blocks
-/// socket syscalls; it is not a substitute for a VM or a complete security boundary.
+/// Optional OS isolation for shell commands. Restricted mode mounts host roots
+/// read-only and blocks Unix sockets; offline mode blocks IP sockets too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellSandbox {
     #[default]
@@ -117,10 +117,10 @@ fn sandbox_command(
     let mut inherited = Vec::new();
     if !network {
         c.arg("--unshare-net");
-        let filter = offline_seccomp_filter()?;
-        c.arg("--seccomp").arg(filter.as_raw_fd().to_string());
-        inherited.push(filter);
     }
+    let filter = sandbox_seccomp_filter(network)?;
+    c.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+    inherited.push(filter);
     // A minimal runtime, rather than mounting the host's home, /run, or /etc.
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(path).exists() {
@@ -140,7 +140,7 @@ fn sandbox_command(
             }
         }
     }
-    for (root, write, dir) in roots {
+    for (root, _write, dir) in roots {
         // Avoid replacing the runtime, pseudo-filesystems or the entire sandbox root.
         if [
             "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/etc",
@@ -148,6 +148,7 @@ fn sandbox_command(
         .iter()
         .any(|p| root == Path::new(p) || root.starts_with(p) || Path::new(p).starts_with(&root))
             || root == Path::new("/")
+            || root == Path::new("/tmp")
         {
             bail!(
                 "sandbox root conflicts with a system directory: {}",
@@ -171,9 +172,10 @@ fn sandbox_command(
         }
         // Mount the opened directory, not a path which can be swapped before bwrap opens it.
         let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        c.arg(if write { "--bind" } else { "--ro-bind" })
-            .arg(source)
-            .arg(&root);
+        // Bind mounts cannot distinguish an ordinary file from a hard link to
+        // an inode outside the root, even if that link is created concurrently.
+        // Make every host root read-only and allow writes only to sandbox tmpfs.
+        c.arg("--ro-bind").arg(source).arg(&root);
         inherited.push(dir);
     }
     c.args([
@@ -227,11 +229,10 @@ fn sandbox_command(
     Ok(c)
 }
 
-// Classic seccomp BPF denies socket creation and direct socket operations in
-// offline mode, including access through filesystem or abstract Unix sockets.
-// io_uring is denied because it can submit socket operations outside syscall filters.
+// Restrict sockets in both modes: online permits only IPv4/IPv6 sockets,
+// offline permits no sockets. io_uring could bypass these syscall checks.
 #[cfg(target_os = "linux")]
-fn offline_seccomp_filter() -> Result<std::fs::File> {
+fn sandbox_seccomp_filter(network: bool) -> Result<std::fs::File> {
     use std::io::Write;
     use std::os::fd::FromRawFd;
     #[cfg(target_arch = "x86_64")]
@@ -239,7 +240,7 @@ fn offline_seccomp_filter() -> Result<std::fs::File> {
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc00000b7;
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    bail!("offline restricted mode is unsupported on this CPU architecture");
+    bail!("restricted mode is unsupported on this CPU architecture");
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         const LD_ABS: u16 = 0x20;
@@ -258,20 +259,38 @@ fn offline_seccomp_filter() -> Result<std::fs::File> {
             instruction(JSET, 0, 1, 0x40000000), // reject x32 ABI
             instruction(RET, 0, 0, DENY),
         ];
-        for syscall in [
-            libc::SYS_socket,
+        if network {
+            // For socket(), inspect seccomp_data.args[0] (the address family).
+            // Return directly on allowed families; no other socket family can
+            // reach local host services through a mounted Unix socket.
+            filter.extend([
+                instruction(JEQ, 0, 5, libc::SYS_socket as u32),
+                instruction(LD_ABS, 0, 0, 16),
+                instruction(JEQ, 2, 0, libc::AF_INET as u32),
+                instruction(JEQ, 1, 0, libc::AF_INET6 as u32),
+                instruction(RET, 0, 0, DENY),
+                instruction(RET, 0, 0, ALLOW),
+            ]);
+        }
+        let mut denied = vec![
             libc::SYS_socketpair,
-            libc::SYS_connect,
-            libc::SYS_bind,
-            libc::SYS_listen,
-            libc::SYS_accept4,
-            libc::SYS_sendto,
-            libc::SYS_sendmsg,
-            libc::SYS_sendmmsg,
             libc::SYS_io_uring_setup,
             libc::SYS_io_uring_enter,
             libc::SYS_io_uring_register,
-        ] {
+        ];
+        if !network {
+            denied.extend([
+                libc::SYS_socket,
+                libc::SYS_connect,
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept4,
+                libc::SYS_sendto,
+                libc::SYS_sendmsg,
+                libc::SYS_sendmmsg,
+            ]);
+        }
+        for syscall in denied {
             filter.push(instruction(JEQ, 0, 1, syscall as u32));
             filter.push(instruction(RET, 0, 0, DENY));
         }
@@ -405,7 +424,11 @@ async fn execute_with_timeout(
                 biased;
                 result = &mut output => {
                     #[cfg(unix)] { guard.0 = None; }
-                    let output = result?; return Ok(format_output(output));
+                    let output = result?;
+                    if !output.status.success() && matches!(sandbox, ShellSandbox::Restricted { .. }) {
+                        bail!("restricted command failed: {}", format_output(output));
+                    }
+                    return Ok(format_output(output));
                 }
                 _ = wait_cancel(cancel) => Some("interrupted"),
                 _ = &mut timeout => Some("timed out"),
@@ -677,7 +700,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret"), "secret").unwrap();
         let access = FileAccess::new(&work, &[], &[]).unwrap();
-        let script = format!("echo ok > result; test ! -e '{}/secret'; test ! -w /usr; if python3 -c 'import socket; socket.socket()' 2>/dev/null; then exit 1; fi", outside.display());
+        let script = format!("echo ok > /tmp/result; test ! -e '{}/secret'; test ! -w /usr; test ! -w .; if python3 -c 'import socket; socket.socket()' 2>/dev/null; then exit 1; fi", outside.display());
         let result = execute_with_access(
             &access,
             &work,
@@ -688,10 +711,7 @@ mod tests {
         .await
         .unwrap();
         assert!(result.starts_with("exit code: 0"), "{result}");
-        assert_eq!(
-            std::fs::read_to_string(work.join("result")).unwrap(),
-            "ok\n"
-        );
+        assert!(!work.join("result").exists());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let connect = format!(
@@ -705,8 +725,11 @@ mod tests {
             ShellSandbox::Restricted { network: false },
         )
         .await
-        .unwrap();
-        assert!(!blocked.starts_with("exit code: 0"), "{blocked}");
+        .unwrap_err();
+        assert!(
+            blocked.to_string().contains("restricted command failed"),
+            "{blocked}"
+        );
         let allowed = execute_with_access(
             &access,
             &work,
@@ -723,7 +746,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
-    async fn offline_blocks_host_unix_socket_and_online_allows_it() {
+    async fn host_unix_socket_is_blocked_in_both_network_modes() {
         use std::os::unix::net::UnixListener;
         let dir = std::env::temp_dir().join(format!("aster-unix-socket-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -743,9 +766,12 @@ mod tests {
             ShellSandbox::Restricted { network: false },
         )
         .await
-        .unwrap();
-        assert!(!blocked.starts_with("exit code: 0"), "{blocked}");
-        let allowed = execute_with_access(
+        .unwrap_err();
+        assert!(
+            blocked.to_string().contains("restricted command failed"),
+            "{blocked}"
+        );
+        let blocked_online = execute_with_access(
             &access,
             &dir,
             "bash",
@@ -753,10 +779,69 @@ mod tests {
             ShellSandbox::Restricted { network: true },
         )
         .await
-        .unwrap();
-        assert!(allowed.starts_with("exit code: 0"), "{allowed}");
+        .unwrap_err();
+        assert!(
+            blocked_online
+                .to_string()
+                .contains("restricted command failed"),
+            "{blocked_online}"
+        );
         drop(listener);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
+    async fn restricted_shell_cannot_write_through_existing_or_concurrent_hardlinks() {
+        let base =
+            std::env::temp_dir().join(format!("aster-sandbox-hardlink-{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let outside = base.join("outside");
+        std::fs::write(&outside, "original").unwrap();
+        std::fs::hard_link(&outside, work.join("linked")).unwrap();
+        let access = FileAccess::new(&work, &[], &[]).unwrap();
+        for network in [false, true] {
+            let result = execute_with_access(
+                &access,
+                &work,
+                "bash",
+                &json!({"command": "printf hacked > linked"}),
+                ShellSandbox::Restricted { network },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                result.to_string().contains("restricted command failed"),
+                "{result}"
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
+        }
+        // A host-side writer creates a hard link after the sandbox is running.
+        // Read-only mounts must still prevent a write through the new link.
+        let args =
+            json!({"command": "while [ ! -e later ]; do sleep 0.05; done; printf hacked > later"});
+        let (result, ()) = tokio::join!(
+            execute_with_access(
+                &access,
+                &work,
+                "bash",
+                &args,
+                ShellSandbox::Restricted { network: false }
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                std::fs::hard_link(&outside, work.join("later")).unwrap();
+            }
+        );
+        let result = result.unwrap_err();
+        assert!(
+            result.to_string().contains("restricted command failed"),
+            "{result}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]
