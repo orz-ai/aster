@@ -24,7 +24,7 @@ Aster brings model conversations, workspace tools, and persistent sessions into 
 
 | | |
 | --- | --- |
-| **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and an optional Linux shell sandbox. |
+| **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and local shell execution. |
 | **[03] Keep the thread**<br>Persistent sessions, context usage estimates, and conversation compaction. | **[04] Bring your model**<br>OpenAI-compatible providers, model discovery, and Windows ChatGPT sign-in. |
 
 ```text
@@ -96,7 +96,7 @@ cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 
 ## Safety and permissions
 
-Interactive writes, edits, and shell commands require approval by default. The optional Linux sandbox has separate filesystem and network limits.
+Interactive writes, edits, and shell commands require approval by default. Aster does not provide a built-in command sandbox: approved commands run locally with the current user's permissions, can access files and networking available to that user, and are not constrained by `--read-dir` / `--write-dir`.
 
 <details>
 <summary><strong>Approval policies and file access</strong></summary>
@@ -169,23 +169,7 @@ If a provider returns a recognized structured context-window overflow error befo
 
 </details>
 
-<details>
-<summary><strong>Linux shell sandbox</strong></summary>
 
-### Shell sandbox
-
-On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP networking is disabled by default; `--sandbox-network on` enables it. For example:
-
-```sh
-aster --sandbox restricted
-aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
-```
-
-The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read roots and read and write the write roots (writable directories cannot be made write-only). The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories.
-
-Disabling networking uses a Linux network namespace and blocks direct host IP networking. Unix sockets in an authorized directory can still connect to host services and provide indirect network access, so this is not a complete network firewall. Take care with hard links, sensitive files inside authorized roots, and concurrent root replacement. This is not a container or VM security boundary. It requires `/usr/bin/bwrap`, kernel namespace support, and sufficient permissions; commands fail without an unsandboxed fallback when unavailable. Restricted mode is not yet supported on macOS or Windows.
-
-</details>
 
 ## Development
 

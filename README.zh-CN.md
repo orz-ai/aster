@@ -24,7 +24,7 @@
 
 | | |
 | --- | --- |
-| **[01] 面向工作区**<br>流式回复、Markdown、文件工具与命令执行。 | **[02] 操作可控**<br>工具确认、可配置文件权限，以及可选的 Linux 命令沙箱。 |
+| **[01] 面向工作区**<br>流式回复、Markdown、文件工具与命令执行。 | **[02] 操作可控**<br>工具确认、可配置文件权限，以及本地命令执行。 |
 | **[03] 延续上下文**<br>持久化会话、上下文用量估算与对话压缩。 | **[04] 连接你的模型**<br>OpenAI 兼容供应商、模型发现和 Windows ChatGPT 登录。 |
 
 ```text
@@ -96,7 +96,7 @@ cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
 
 ## 安全与权限
 
-交互模式下，写入、编辑和命令执行默认需要确认。可选的 Linux 沙箱有独立的文件与网络限制。
+交互模式下，写入、编辑和命令执行默认需要确认。Aster 不提供内置命令沙箱：获准的 shell 命令在本机以当前用户权限运行，可读写用户有权限访问的目录并使用网络，`--read-dir` / `--write-dir` 不限制 shell。
 
 <details>
 <summary><strong>审批策略与文件访问范围</strong></summary>
@@ -171,23 +171,7 @@ Aster 优先使用供应商模型元数据中的上下文窗口；`--context-win
 
 </details>
 
-<details>
-<summary><strong>Linux 命令沙箱</strong></summary>
 
-### 命令沙箱
-
-Linux 上安装 `bubblewrap` 后，可用 `--sandbox restricted` 为 `bash` 工具启用隔离；默认关闭 IP 网络，使用 `--sandbox-network on` 允许网络。例：
-
-```sh
-aster --sandbox restricted
-aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
-```
-
-沙箱只影响 shell 工具，不影响模型供应商连接、内置文件工具、会话或 `@path` 输入；操作确认策略仍然生效。命令可读取配置的读目录，并可读取和写入写目录（可写目录不能保证只写）。沙箱还只读挂载 `/usr` 和系统程序目录，提供临时 `/tmp`，清空原有环境变量；因此部分开发工具、凭据和代理需要另行配置。沙箱根目录不得与系统目录冲突。
-
-网络关闭使用 Linux 网络命名空间，阻止直接访问宿主机 IP 网络；如果授权目录包含可连接的 Unix 套接字，命令仍可能借助宿主服务访问网络，请勿将此模式当作完整的网络防火墙。硬链接、授权目录中的敏感文件和并发目录替换也需谨慎处理。该功能不是容器或虚拟机安全边界。需要 `/usr/bin/bwrap`、内核命名空间支持和相应权限；不可用时命令执行失败，不会自动降级。macOS 和 Windows 暂不支持此模式。
-
-</details>
 
 ## 开发
 

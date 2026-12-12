@@ -118,9 +118,6 @@ impl Agent {
             .and_then(|s| self.config.context_window(s));
         self.inner.set_context_window(tokens.or(metadata));
     }
-    pub fn set_shell_sandbox(&mut self, sandbox: runtime::ShellSandbox) {
-        self.inner.set_shell_sandbox(sandbox);
-    }
     pub fn set_file_access(&mut self, access: runtime::FileAccess) {
         self.inner.set_file_access(access);
     }

@@ -72,18 +72,6 @@ impl FileAccess {
         })
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn sandbox_roots(&self) -> Vec<(PathBuf, bool)> {
-        let mut roots: Vec<_> = self
-            .read
-            .iter()
-            .map(|r| (r.path.clone(), false))
-            .chain(self.write.iter().map(|r| (r.path.clone(), true)))
-            .collect();
-        roots.sort_by_key(|(path, write)| (path.components().count(), *write));
-        roots
-    }
-
     fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {
         let input = Path::new(path);
         if input.as_os_str().is_empty()

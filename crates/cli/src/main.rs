@@ -56,12 +56,6 @@ struct Cli {
     /// Set allowed file-tool write directories (repeatable; default: working directory).
     #[arg(long, global = true, value_name = "DIR")]
     write_dir: Vec<PathBuf>,
-    /// Isolate shell commands with bubblewrap (Linux only).
-    #[arg(long, global = true, default_value = "off", value_parser = ["off", "restricted"])]
-    sandbox: String,
-    /// Allow IP network access in restricted mode (default: disabled).
-    #[arg(long, global = true, requires = "sandbox", value_parser = ["off", "on"])]
-    sandbox_network: Option<String>,
     /// Estimated model context window in tokens (set to match your model).
     #[arg(long, global = true)]
     context_window: Option<usize>,
@@ -96,8 +90,6 @@ fn main() -> Result<()> {
     if cli.context_window.is_some_and(|n| n < 1024) {
         anyhow::bail!("--context-window must be at least 1024");
     }
-
-    let sandbox = shell_sandbox(&cli)?;
 
     match cli.command {
         #[cfg(feature = "desktop")]
@@ -137,7 +129,6 @@ fn main() -> Result<()> {
             let agent = CodingAgentRunner::new(provider, cwd, selected_tools)
                 .with_approval_policy(approval_policy(&cli.approval))
                 .with_file_access(access)
-                .with_shell_sandbox(sandbox)
                 .with_context_window(cli.context_window.or(metadata_window));
             let (runner, mut events) = Runner::new(Arc::new(agent));
             let task = AgentTask {
@@ -178,7 +169,6 @@ fn main() -> Result<()> {
 }
 
 fn run_agent(cli: Cli) -> Result<()> {
-    let sandbox = shell_sandbox(&cli)?;
     let cwd = std::env::current_dir()?;
     let access = runtime::FileAccess::new(&cwd, &cli.read_dir, &cli.write_dir)?;
     let dir = cli
@@ -235,7 +225,6 @@ fn run_agent(cli: Cli) -> Result<()> {
     )?;
     agent.set_approval_policy(approval_policy(&cli.approval));
     agent.set_file_access(access);
-    agent.set_shell_sandbox(sandbox);
     agent.set_context_window(cli.context_window);
     if one_shot {
         runtime.block_on(async {
@@ -248,19 +237,6 @@ fn run_agent(cli: Cli) -> Result<()> {
             runtime,
             (!prompt.trim().is_empty()).then_some(prompt),
         )
-    }
-}
-
-fn shell_sandbox(cli: &Cli) -> Result<runtime::ShellSandbox> {
-    if cli.sandbox == "off" {
-        if cli.sandbox_network.is_some() {
-            anyhow::bail!("--sandbox-network requires --sandbox restricted");
-        }
-        Ok(runtime::ShellSandbox::Off)
-    } else {
-        Ok(runtime::ShellSandbox::Restricted {
-            network: cli.sandbox_network.as_deref() == Some("on"),
-        })
     }
 }
 
@@ -310,5 +286,18 @@ fn print_harness_event(event: domain::HarnessEvent) {
             ..
         } => eprintln!("{output}"),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod cli_local_execution_tests {
+    use super::*;
+
+    #[test]
+    fn removed_sandbox_options_are_rejected() {
+        let cli = Cli::try_parse_from(["aster"]).unwrap();
+        assert_eq!(approval_policy(&cli.approval), runtime::ApprovalPolicy::Ask);
+        assert!(Cli::try_parse_from(["aster", "--sandbox", "restricted"]).is_err());
+        assert!(Cli::try_parse_from(["aster", "--sandbox-network", "off"]).is_err());
     }
 }
