@@ -174,7 +174,7 @@ If a provider returns a recognized structured context-window overflow error befo
 
 ### Shell sandbox
 
-On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP networking is disabled by default; `--sandbox-network on` enables it. For example:
+On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP and Unix sockets are disabled by default; `--sandbox-network on` enables them. For example:
 
 ```sh
 aster --sandbox restricted
@@ -183,7 +183,11 @@ aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
 
 The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read roots and read and write the write roots (writable directories cannot be made write-only). The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories.
 
-Disabling networking uses a Linux network namespace and blocks direct host IP networking. Unix sockets in an authorized directory can still connect to host services and provide indirect network access, so this is not a complete network firewall. Take care with hard links, sensitive files inside authorized roots, and concurrent root replacement. This is not a container or VM security boundary. It requires `/usr/bin/bwrap`, kernel namespace support, and sufficient permissions; commands fail without an unsandboxed fallback when unavailable. Restricted mode is not yet supported on macOS or Windows.
+Offline mode combines a Linux network namespace with seccomp to block socket operations (including Unix sockets and socketpair) and io_uring, so programs that depend on local sockets may not work. It supports x86_64 and aarch64; other architectures fail closed. With networking enabled, both IP and Unix sockets are allowed, including connections to host services through sockets in authorized directories. This option applies to tool commands, not model-provider connections.
+
+Mount sources are pinned to directory handles opened at configuration time to prevent root-path replacement during startup; concurrent changes inside an authorized directory are not fully isolated. A hard link in a writable directory can still modify the same file outside it. Do not treat this as a security boundary when untrusted hard links or concurrent writers are present, and remember that sensitive files inside authorized roots are visible. This is not a container or VM. It requires a root-owned `/usr/bin/bwrap` that is not group/world writable, `/bin/bash`, kernel namespaces, seccomp, and sufficient permissions. If unavailable, commands fail without an unsandboxed fallback.
+
+Restricted mode is unsupported on macOS and Windows and fails rather than running without isolation. macOS system sandboxing and Windows AppContainer, restricted tokens, and Job Objects are possible directions for future evaluation; file, process, and network isolation are not implemented on those platforms.
 
 </details>
 

@@ -73,15 +73,22 @@ impl FileAccess {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn sandbox_roots(&self) -> Vec<(PathBuf, bool)> {
-        let mut roots: Vec<_> = self
+    pub(crate) fn sandbox_roots(&self) -> Result<Vec<(PathBuf, bool, std::fs::File)>> {
+        let mut roots = Vec::new();
+        for (root, write) in self
             .read
             .iter()
-            .map(|r| (r.path.clone(), false))
-            .chain(self.write.iter().map(|r| (r.path.clone(), true)))
-            .collect();
-        roots.sort_by_key(|(path, write)| (path.components().count(), *write));
-        roots
+            .map(|root| (root, false))
+            .chain(self.write.iter().map(|root| (root, true)))
+        {
+            roots.push((
+                root.path.clone(),
+                write,
+                root.dir.try_clone()?.into_std_file(),
+            ));
+        }
+        roots.sort_by_key(|(path, write, _)| (path.components().count(), *write));
+        Ok(roots)
     }
 
     fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {

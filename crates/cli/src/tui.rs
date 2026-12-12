@@ -2102,9 +2102,15 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).split(inner);
         let warning = if approval.request.tool == "bash" {
             match approval.request.shell_sandbox {
-                runtime::ShellSandbox::Off => "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。",
-                runtime::ShellSandbox::Restricted { network: false } => "\n命令沙箱：限制目录，禁用 IP 网络；授权目录中的 Unix 套接字仍可能连接宿主机服务。",
-                runtime::ShellSandbox::Restricted { network: true } => "\n命令沙箱：限制目录，允许 IP 网络。",
+                runtime::ShellSandbox::Off => {
+                    "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。"
+                }
+                runtime::ShellSandbox::Restricted { network: false } => {
+                    "\n命令沙箱：禁用 IP 和 Unix 套接字；硬链接仍可能影响目录外文件。"
+                }
+                runtime::ShellSandbox::Restricted { network: true } => {
+                    "\n命令沙箱：允许网络及 Unix 套接字；硬链接仍可能影响目录外文件。"
+                }
             }
         } else {
             ""

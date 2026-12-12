@@ -59,7 +59,7 @@ struct Cli {
     /// Isolate shell commands with bubblewrap (Linux only).
     #[arg(long, global = true, default_value = "off", value_parser = ["off", "restricted"])]
     sandbox: String,
-    /// Allow IP network access in restricted mode (default: disabled).
+    /// Allow network and Unix sockets in restricted mode (default: disabled).
     #[arg(long, global = true, requires = "sandbox", value_parser = ["off", "on"])]
     sandbox_network: Option<String>,
     /// Estimated model context window in tokens (set to match your model).

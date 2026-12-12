@@ -74,8 +74,8 @@ pub(crate) fn check_file_access(
     }
 }
 
-/// Optional OS isolation for shell commands. The network namespace blocks IP networking;
-/// explicitly mounted Unix sockets can still provide access to host services.
+/// Optional OS isolation for shell commands. Offline restricted mode also blocks
+/// socket syscalls; it is not a substitute for a VM or a complete security boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellSandbox {
     #[default]
@@ -92,6 +92,7 @@ fn sandbox_command(
     command: &str,
     network: bool,
 ) -> Result<tokio::process::Command> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     let binary = Path::new("/usr/bin/bwrap");
     let metadata = std::fs::metadata(binary)
@@ -100,8 +101,8 @@ fn sandbox_command(
         bail!("bubblewrap must be a root-owned executable that is not group/world writable");
     }
     let cwd = std::fs::canonicalize(cwd).context("cannot resolve sandbox working directory")?;
-    let roots = access.sandbox_roots();
-    if !roots.iter().any(|(root, _)| cwd.starts_with(root)) {
+    let roots = access.sandbox_roots()?;
+    if !roots.iter().any(|(root, _, _)| cwd.starts_with(root)) {
         bail!("sandbox working directory is outside the configured directory roots");
     }
     let mut c = tokio::process::Command::new(binary);
@@ -113,8 +114,12 @@ fn sandbox_command(
         "--unshare-ipc",
         "--unshare-uts",
     ]);
+    let mut inherited = Vec::new();
     if !network {
         c.arg("--unshare-net");
+        let filter = offline_seccomp_filter()?;
+        c.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+        inherited.push(filter);
     }
     // A minimal runtime, rather than mounting the host's home, /run, or /etc.
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
@@ -135,7 +140,7 @@ fn sandbox_command(
             }
         }
     }
-    for (root, write) in roots {
+    for (root, write, dir) in roots {
         // Avoid replacing the runtime, pseudo-filesystems or the entire sandbox root.
         if [
             "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/etc",
@@ -155,9 +160,21 @@ fn sandbox_command(
                 root.display()
             );
         }
+        let current = std::fs::metadata(&root)
+            .with_context(|| format!("cannot inspect sandbox root: {}", root.display()))?;
+        let opened = dir.metadata()?;
+        if current.dev() != opened.dev() || current.ino() != opened.ino() {
+            bail!(
+                "sandbox root was replaced since configuration: {}",
+                root.display()
+            );
+        }
+        // Mount the opened directory, not a path which can be swapped before bwrap opens it.
+        let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
         c.arg(if write { "--bind" } else { "--ro-bind" })
-            .arg(&root)
+            .arg(source)
             .arg(&root);
+        inherited.push(dir);
     }
     c.args([
         "--clearenv",
@@ -172,9 +189,110 @@ fn sandbox_command(
         "/tmp",
         "--chdir",
     ])
-    .arg(cwd)
-    .args(["--", "/bin/sh", "-c", command]);
+    .arg(cwd);
+    // Bubblewrap leaves mount source descriptors open. A trusted, environment-cleared
+    // Bash wrapper closes every inherited descriptor before invoking untrusted shell code.
+    if !Path::new("/bin/bash").is_file() {
+        bail!("restricted mode requires /bin/bash to close sandbox setup descriptors");
+    }
+    let mut wrapper = String::from("set -e; ");
+    for file in &inherited {
+        wrapper.push_str(&format!("exec {}<&-; ", file.as_raw_fd()));
+    }
+    wrapper.push_str("exec /bin/sh -c \"$1\"");
+    c.args([
+        "--",
+        "/bin/bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        &wrapper,
+        "aster-sandbox",
+        command,
+    ]);
+    // Bubblewrap consumes these descriptors while creating mounts and seccomp;
+    // the wrapper above must close them before running user-controlled commands.
+    unsafe {
+        c.pre_exec(move || {
+            for file in &inherited {
+                let fd = file.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
     Ok(c)
+}
+
+// Classic seccomp BPF denies socket creation and direct socket operations in
+// offline mode, including access through filesystem or abstract Unix sockets.
+// io_uring is denied because it can submit socket operations outside syscall filters.
+#[cfg(target_os = "linux")]
+fn offline_seccomp_filter() -> Result<std::fs::File> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc00000b7;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    bail!("offline restricted mode is unsupported on this CPU architecture");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const LD_ABS: u16 = 0x20;
+        const JEQ: u16 = 0x15;
+        const JSET: u16 = 0x45;
+        const RET: u16 = 0x06;
+        const ALLOW: u32 = 0x7fff0000;
+        const KILL: u32 = 0x80000000;
+        const DENY: u32 = 0x00050000 | libc::EPERM as u32;
+        let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+        let mut filter = vec![
+            instruction(LD_ABS, 0, 0, 4), // seccomp_data.arch
+            instruction(JEQ, 1, 0, AUDIT_ARCH),
+            instruction(RET, 0, 0, KILL),
+            instruction(LD_ABS, 0, 0, 0),        // seccomp_data.nr
+            instruction(JSET, 0, 1, 0x40000000), // reject x32 ABI
+            instruction(RET, 0, 0, DENY),
+        ];
+        for syscall in [
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_accept4,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            filter.push(instruction(JEQ, 0, 1, syscall as u32));
+            filter.push(instruction(RET, 0, 0, DENY));
+        }
+        filter.push(instruction(RET, 0, 0, ALLOW));
+        let name = c"aster-seccomp";
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("create seccomp filter");
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                filter.as_ptr().cast::<u8>(),
+                filter.len() * std::mem::size_of::<libc::sock_filter>(),
+            )
+        };
+        file.write_all(bytes)?;
+        use std::io::Seek;
+        file.rewind()?;
+        Ok(file)
+    }
 }
 
 pub(crate) async fn execute_with_access(
@@ -559,7 +677,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret"), "secret").unwrap();
         let access = FileAccess::new(&work, &[], &[]).unwrap();
-        let script = format!("echo ok > result; test ! -e '{}/secret'; test ! -w /usr; python3 -c 'import socket; s=socket.socket(); s.settimeout(1); assert s.connect_ex((\"1.1.1.1\",80)) != 0'", outside.display());
+        let script = format!("echo ok > result; test ! -e '{}/secret'; test ! -w /usr; if python3 -c 'import socket; socket.socket()' 2>/dev/null; then exit 1; fi", outside.display());
         let result = execute_with_access(
             &access,
             &work,
@@ -600,6 +718,127 @@ mod tests {
         .unwrap();
         assert!(allowed.starts_with("exit code: 0"), "{allowed}");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
+    async fn offline_blocks_host_unix_socket_and_online_allows_it() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("aster-unix-socket-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("service.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let command = format!(
+            "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+            socket.display()
+        );
+        let args = json!({"command": command});
+        let blocked = execute_with_access(
+            &access,
+            &dir,
+            "bash",
+            &args,
+            ShellSandbox::Restricted { network: false },
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.starts_with("exit code: 0"), "{blocked}");
+        let allowed = execute_with_access(
+            &access,
+            &dir,
+            "bash",
+            &args,
+            ShellSandbox::Restricted { network: true },
+        )
+        .await
+        .unwrap();
+        assert!(allowed.starts_with("exit code: 0"), "{allowed}");
+        drop(listener);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
+    async fn sandbox_mount_uses_opened_directory_after_path_replacement() {
+        let base =
+            std::env::temp_dir().join(format!("aster-sandbox-root-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker"), "original").unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let mut command = sandbox_command(&access, &dir, "cat marker", false).unwrap();
+        std::fs::rename(&dir, base.join("original")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marker"), "replacement").unwrap();
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "original");
+        assert!(sandbox_command(&access, &dir, "true", false)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("replaced"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and permission to create Linux namespaces"]
+    async fn sandbox_does_not_expose_mount_descriptors_to_command() {
+        let dir = std::env::temp_dir().join(format!("aster-sandbox-fds-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let command = r#"python3 -c 'import os; [(print(os.readlink("/proc/self/fd/"+fd))) for fd in os.listdir("/proc/self/fd") if os.path.exists("/proc/self/fd/"+fd)]'"#;
+        let output = execute_with_access(
+            &access,
+            &dir,
+            "bash",
+            &json!({"command": command}),
+            ShellSandbox::Restricted { network: false },
+        )
+        .await
+        .unwrap();
+        assert!(output.starts_with("exit code: 0"), "{output}");
+        assert!(
+            !output.contains(&dir.to_string_lossy().to_string()),
+            "sandbox inherited a host directory descriptor: {output}"
+        );
+        assert!(
+            !output.contains("aster-seccomp"),
+            "sandbox inherited seccomp descriptor: {output}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unavailable_or_invalid_restricted_mode_never_runs_unsandboxed() {
+        let dir = std::env::temp_dir().join(format!("aster-no-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[std::path::PathBuf::from("/usr")], &[]).unwrap();
+        let marker = dir.join("ran");
+        let command = format!("touch '{}'", marker.display());
+        let result = execute_with_access(
+            &access,
+            &dir,
+            "bash",
+            &json!({"command":command}),
+            ShellSandbox::Restricted { network: false },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "invalid root or unavailable bwrap must fail before execution"
+        );
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
