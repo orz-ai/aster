@@ -945,6 +945,18 @@ const ENABLE_SCROLL: crossterm::style::Print<&str> =
 #[cfg(windows)]
 const ENABLE_SCROLL: crossterm::event::EnableMouseCapture = crossterm::event::EnableMouseCapture;
 
+// Mintty saves its character set with the cursor on entry to the alternate
+// screen and restores it on exit. Select UTF-8 before printing any UI text.
+fn mintty_charset(program: Option<&str>) -> crossterm::style::Print<&'static str> {
+    crossterm::style::Print(
+        if program.is_some_and(|name| name.eq_ignore_ascii_case("mintty")) {
+            "\x1b%G"
+        } else {
+            ""
+        },
+    )
+}
+
 struct Screen {
     terminal: Terminal<TerminalBackend<Stdout>>,
     keyboard_enhanced: bool,
@@ -956,6 +968,7 @@ impl Screen {
         if let Err(error) = execute!(
             stdout,
             EnterAlternateScreen,
+            mintty_charset(std::env::var("TERM_PROGRAM").ok().as_deref()),
             EnableBracketedPaste,
             ENABLE_SCROLL
         ) {
@@ -1131,6 +1144,8 @@ pub fn interactive(
             }
         }
     });
+    #[cfg(windows)]
+    let _encoding = crate::console_encoding::ConsoleEncoding::utf8();
     let mut screen = Screen::open()?;
     let web_shell = cfg!(target_os = "linux")
         && std::path::Path::new("/run/codex-environment").is_dir()
@@ -2601,6 +2616,13 @@ mod tests {
         assert!(app.messages[2].text.contains("config contents"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn selects_utf8_only_for_mintty() {
+        assert_eq!(mintty_charset(Some("mintty")).0, "\x1b%G");
+        assert_eq!(mintty_charset(Some("WezTerm")).0, "");
+        assert_eq!(mintty_charset(None).0, "");
+    }
+
     #[test]
     fn draws_welcome_and_unicode_input() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();

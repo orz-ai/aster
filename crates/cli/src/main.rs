@@ -1,5 +1,7 @@
 mod agent;
 mod chatgpt;
+#[cfg(windows)]
+mod console_encoding;
 mod markdown;
 mod model_catalog;
 mod providers;
