@@ -202,8 +202,7 @@ struct App {
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
     busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
     scroll: ScrollState,    // 消息区的滚动位置
-    inset_top_corners: bool,
-    help: bool, // 是否显示帮助面板/快捷键提示
+    help: bool,             // 是否显示帮助面板/快捷键提示
     session_dir: Option<PathBuf>,
     session_path: Option<PathBuf>,
     session_id: String,
@@ -269,7 +268,6 @@ impl App {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: std::env::var("ASTER_INSET_TOP_CORNERS").as_deref() == Ok("1"),
             help: false,
             session_dir: agent.session_dir().map(|p| p.to_owned()),
             session_path: agent.session_path().map(|p| p.to_owned()),
@@ -955,8 +953,12 @@ impl Screen {
         }
         match Terminal::new(TerminalBackend::new(stdout)) {
             Ok(mut terminal) => {
-                let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
-                    .unwrap_or(false)
+                let keyboard = crossterm::terminal::supports_keyboard_enhancement();
+                // Avoid a second query on terminals that already timed out.
+                if cfg!(windows) || keyboard.is_ok() {
+                    let _ = terminal.backend_mut().measure_rules();
+                }
+                let keyboard_enhanced = keyboard.unwrap_or(false)
                     && execute!(
                         terminal.backend_mut(),
                         PushKeyboardEnhancementFlags(
@@ -1409,7 +1411,6 @@ pub fn interactive(
                     continue;
                 }
                 match key.code {
-                    KeyCode::F(6) => app.inset_top_corners = !app.inset_top_corners,
                     KeyCode::Tab => {
                         app.complete_slash_selection();
                     }
@@ -1778,40 +1779,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
             layout[1],
         );
     }
-    let input_area = layout[2];
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }));
-    let title = if app.busy {
-        " 消息 · 正在处理 "
-    } else {
-        " 消息 "
-    };
-    let inner = input_block.inner(input_area);
-    // Some terminal fonts draw the upper arcs one cell outside the verticals.
-    // Compensate only on the title row, keeping the editor and cursor fixed.
-    if app.inset_top_corners && input_area.width >= 6 && input_area.height >= 3 {
-        let sides = Borders::LEFT | Borders::RIGHT;
-        frame.render_widget(
-            input_block
-                .clone()
-                .borders(sides | Borders::TOP)
-                .title(title.trim_start()),
-            Rect::new(input_area.x + 1, input_area.y, input_area.width - 2, 1),
-        );
-        frame.render_widget(
-            input_block.borders(sides | Borders::BOTTOM),
-            Rect::new(
-                input_area.x,
-                input_area.y + 1,
-                input_area.width,
-                input_area.height - 1,
-            ),
-        );
-    } else {
-        frame.render_widget(input_block.title(title), input_area);
-    }
+        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
+        .title(if app.busy {
+            " 消息 · 正在处理 "
+        } else {
+            " 消息 "
+        });
+    let inner = input_block.inner(layout[2]);
+    frame.render_widget(input_block, layout[2]);
     let prompt = if app.input.is_empty() {
         "输入消息，或输入 / 查看命令"
     } else {
@@ -1919,7 +1897,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\nF6 切换输入框上圆角校正\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
@@ -2248,7 +2226,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2331,7 +2308,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2461,7 +2437,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2556,7 +2531,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: Some(dir.clone()),
             session_path: None,
@@ -2595,7 +2569,6 @@ mod tests {
             cursor: "你好".len(),
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2643,24 +2616,11 @@ mod tests {
         assert!(logo_row < input_row);
         let original_screen = terminal.backend().buffer().clone();
         let y = input_row as u16;
-        // The 76-column editor is centered in an 80-column terminal.
-        assert_eq!(original_screen[(2, y)].symbol(), "╭");
-        assert_eq!(original_screen[(77, y)].symbol(), "╮");
-        app.inset_top_corners = true;
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let corrected = terminal.backend().buffer();
-        assert_eq!(corrected[(2, y)].symbol(), " ");
-        assert_eq!(corrected[(3, y)].symbol(), "╭");
-        assert_eq!(corrected[(76, y)].symbol(), "╮");
-        assert_eq!(corrected[(77, y)].symbol(), " ");
-        for x in 0..80 {
-            for row in [y + 1, y + 2] {
-                assert_eq!(corrected[(x, row)], original_screen[(x, row)]);
-            }
+        for (x, top, bottom) in [(2, "╭", "╰"), (77, "╮", "╯")] {
+            assert_eq!(original_screen[(x, y)].symbol(), top);
+            assert_eq!(original_screen[(x, y + 1)].symbol(), "│");
+            assert_eq!(original_screen[(x, y + 2)].symbol(), bottom);
         }
-        app.inset_top_corners = false;
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert_eq!(terminal.backend().buffer(), &original_screen);
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
             runtime::ApprovalRequest {
@@ -2831,7 +2791,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2905,7 +2864,6 @@ mod tests {
             cursor: 0,
             busy: true,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2950,7 +2908,6 @@ mod tests {
             cursor: 0,
             busy: true,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2991,7 +2948,6 @@ mod tests {
             cursor: 0,
             busy: false,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3047,7 +3003,6 @@ mod tests {
             cursor: 0,
             busy: true,
             scroll: ScrollState::default(),
-            inset_top_corners: false,
             help: false,
             session_dir: None,
             session_path: None,
