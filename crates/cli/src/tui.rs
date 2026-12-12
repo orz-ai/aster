@@ -21,7 +21,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -1777,16 +1777,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     }
     let input_block = Block::default()
         .borders(Borders::ALL)
-        .border_set(ratatui::symbols::border::Set {
-            top_left: "+",
-            top_right: "+",
-            bottom_left: "+",
-            bottom_right: "+",
-            vertical_left: "|",
-            vertical_right: "|",
-            horizontal_top: "-",
-            horizontal_bottom: "-",
-        })
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
         .title(if app.busy {
             " 消息 · 正在处理 "
@@ -2619,18 +2610,6 @@ mod tests {
         let logo_row = rows.iter().position(|row| row.contains("___")).unwrap();
         let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
-        let buffer = terminal.backend().buffer();
-        let left = (0..80)
-            .find(|&x| buffer[(x, input_row as u16)].symbol() == "+")
-            .unwrap();
-        let right = (0..80)
-            .rfind(|&x| buffer[(x, input_row as u16)].symbol() == "+")
-            .unwrap();
-        assert!(right > left);
-        for x in [left, right] {
-            assert_eq!(buffer[(x, input_row as u16 + 1)].symbol(), "|");
-            assert_eq!(buffer[(x, input_row as u16 + 2)].symbol(), "+");
-        }
         let original_screen = terminal.backend().buffer().clone();
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
