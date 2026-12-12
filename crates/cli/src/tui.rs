@@ -2101,17 +2101,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(block, popup);
         let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(5)]).split(inner);
         let warning = if approval.request.tool == "bash" {
-            match approval.request.shell_sandbox {
-                runtime::ShellSandbox::Off => {
-                    "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。"
-                }
-                runtime::ShellSandbox::Restricted { network: false } => {
-                    "\n命令沙箱：宿主目录只读，仅临时目录可写；禁用网络和 Unix 套接字。目录内硬链接内容仍可读取。"
-                }
-                runtime::ShellSandbox::Restricted { network: true } => {
-                    "\n命令沙箱：宿主目录只读，仅临时目录可写；允许 IP 网络，禁用 Unix 套接字。目录内硬链接内容仍可读取。"
-                }
-            }
+            "\n警告：命令不受文件工具目录限制，可访问当前用户有权访问的文件。"
         } else {
             ""
         };
@@ -2626,7 +2616,6 @@ mod tests {
             runtime::ApprovalRequest {
                 cwd: PathBuf::from("/project"),
                 tool: "write".into(),
-                shell_sandbox: runtime::ShellSandbox::Off,
                 arguments: serde_json::json!({"path": "output.txt", "content": "example 静夜思\n床前明月光，疑是地上霜。"}),
             },
             reply,
@@ -2683,7 +2672,6 @@ mod tests {
             runtime::ApprovalRequest {
                 cwd: PathBuf::from("/project"),
                 tool: "bash".into(),
-                shell_sandbox: runtime::ShellSandbox::Off,
                 arguments: serde_json::json!({"command": "ls"}),
             },
             reply,

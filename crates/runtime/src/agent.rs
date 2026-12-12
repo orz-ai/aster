@@ -39,7 +39,6 @@ pub struct ApprovalRequest {
     pub cwd: PathBuf,
     pub tool: String,
     pub arguments: Value,
-    pub shell_sandbox: crate::ShellSandbox,
 }
 
 pub type ApprovalHandler = Arc<
@@ -58,7 +57,6 @@ pub struct CodingAgent {
     approval_handler: Option<ApprovalHandler>,
     approved_operations: HashSet<(String, String)>,
     file_access: Result<FileAccess, String>,
-    shell_sandbox: crate::ShellSandbox,
     context_window: Option<usize>,
     last_usage: Option<(usize, domain::ModelUsage)>,
     context_summary: Option<(usize, String)>,
@@ -85,7 +83,6 @@ impl CodingAgent {
             approval_handler: None,
             approved_operations: HashSet::new(),
             file_access,
-            shell_sandbox: crate::ShellSandbox::Off,
             context_window: None,
             last_usage: None,
             context_summary: None,
@@ -115,10 +112,6 @@ impl CodingAgent {
     /// Update model metadata without discarding the current conversation summary.
     pub fn update_model_context_window(&mut self, tokens: Option<usize>) {
         self.context_window = tokens.map(|n| n.max(1024));
-    }
-    pub fn set_shell_sandbox(&mut self, sandbox: crate::ShellSandbox) {
-        self.shell_sandbox = sandbox;
-        self.approved_operations.clear();
     }
     pub fn set_provider(
         &mut self,
@@ -557,7 +550,6 @@ impl CodingAgent {
                                                 cwd: self.session.cwd.clone(),
                                                 tool: name.clone(),
                                                 arguments: args.clone(),
-                                                shell_sandbox: self.shell_sandbox,
                                             };
                                             let decision = tokio::select! {
                                                 biased;
@@ -590,7 +582,6 @@ impl CodingAgent {
                                     &self.session.cwd,
                                     name,
                                     &args,
-                                    self.shell_sandbox,
                                     cancel,
                                 )
                                 .await;

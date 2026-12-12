@@ -24,7 +24,7 @@ Aster brings model conversations, workspace tools, and persistent sessions into 
 
 | | |
 | --- | --- |
-| **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and an optional Linux shell sandbox. |
+| **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and local shell execution. |
 | **[03] Keep the thread**<br>Persistent sessions, context usage estimates, and conversation compaction. | **[04] Bring your model**<br>OpenAI-compatible providers, model discovery, and Windows ChatGPT sign-in. |
 
 ```text
@@ -96,7 +96,7 @@ cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 
 ## Safety and permissions
 
-Interactive writes, edits, and shell commands require approval by default. Shell sandboxing is off by default: approved commands run locally with the current user's permissions, can access files and networking available to that user, and are not constrained by `--read-dir` / `--write-dir`. The Linux sandbox below can be enabled explicitly when isolation is needed.
+Interactive writes, edits, and shell commands require approval by default. Aster does not provide a built-in command sandbox: approved commands run locally with the current user's permissions, can access files and networking available to that user, and are not constrained by `--read-dir` / `--write-dir`.
 
 <details>
 <summary><strong>Approval policies and file access</strong></summary>
@@ -169,27 +169,7 @@ If a provider returns a recognized structured context-window overflow error befo
 
 </details>
 
-<details>
-<summary><strong>Linux shell sandbox</strong></summary>
 
-### Shell sandbox
-
-On Linux, install `bubblewrap` and use `--sandbox restricted` to isolate the `bash` tool. IP and Unix sockets are disabled by default; `--sandbox-network on` enables IPv4/IPv6 networking while Unix sockets remain disabled. For example:
-
-```sh
-aster --sandbox restricted
-aster --sandbox restricted --sandbox-network on --read-dir . --write-dir ./src
-```
-
-The sandbox applies only to shell commands, not model-provider connections, built-in file tools, sessions, or explicit `@path` input. Approval policies still apply. Commands can read the configured read and write roots, but every host directory is mounted read-only; only the sandbox’s temporary `/tmp` is writable, and its contents do not persist after the command. Even when `--write-dir` is set, a restricted shell cannot write there. Use the built-in `write` / `edit` tools and the applicable approvals for project changes. The sandbox also mounts `/usr` and system executable directories read-only, provides a temporary `/tmp`, and clears the inherited environment, so some development tools, credentials, and proxies require separate setup. Sandbox roots cannot overlap system directories or be `/tmp` itself.
-
-Offline mode combines a Linux network namespace with seccomp to block socket operations (including Unix sockets and socketpair) and io_uring, so programs that depend on local sockets may not work. It supports x86_64 and aarch64; other architectures fail closed. With networking enabled, only IPv4/IPv6 sockets are permitted; Unix sockets remain blocked. IP networking, including local services, may provide external access. This option applies to tool commands, not model-provider connections.
-
-Mount sources are pinned to directory handles opened at configuration time to prevent root-path replacement during startup; concurrent changes inside an authorized directory are not fully isolated. Read-only mounts prevent writes through hard links, including links created after the sandbox starts. A hard link inside an authorized root can still be read even when its other name is outside the root, and host-side changes within that directory remain visible. Sensitive files inside authorized roots are visible, so this is not a confidentiality boundary. This is not a container or VM. It requires a root-owned `/usr/bin/bwrap` that is not group/world writable, `/bin/bash`, kernel namespaces, seccomp, and sufficient permissions. If unavailable, commands fail without an unsandboxed fallback.
-
-Restricted mode is unsupported on macOS and Windows and fails rather than running without isolation. macOS system sandboxing and Windows AppContainer, restricted tokens, and Job Objects are possible directions for future evaluation; file, process, and network isolation are not implemented on those platforms.
-
-</details>
 
 ## Development
 
