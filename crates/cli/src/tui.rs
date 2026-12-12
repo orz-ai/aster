@@ -964,6 +964,7 @@ impl Screen {
         if let Err(error) = execute!(
             stdout,
             EnterAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             EnableBracketedPaste,
             ENABLE_SCROLL
         ) {

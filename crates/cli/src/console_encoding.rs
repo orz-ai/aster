@@ -14,6 +14,7 @@ pub struct ConsoleEncoding {
 impl ConsoleEncoding {
     pub fn msys_gbk(&self) -> bool {
         self.output == Some(936)
+            && std::env::var_os(crate::git_bash::ACTIVE).is_none()
             && (std::env::var_os("MSYSTEM").is_some()
                 || std::env::var("TERM_PROGRAM")
                     .is_ok_and(|name| name.eq_ignore_ascii_case("mintty")))
