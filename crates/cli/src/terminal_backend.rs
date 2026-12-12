@@ -9,40 +9,19 @@ use ratatui::{
 
 pub struct TerminalBackend<W: Write> {
     inner: CrosstermBackend<W>,
-    join_rules: bool,
+    protect_overlay: bool,
 }
 
 impl<W: Write> TerminalBackend<W> {
     pub fn new(writer: W) -> Self {
         Self {
             inner: CrosstermBackend::new(writer),
-            join_rules: false,
+            protect_overlay: false,
         }
     }
 
-    // Run once on the empty alternate screen, before the first frame.
-    pub fn measure_rules(&mut self) -> io::Result<()> {
-        use crossterm::{
-            cursor::{position, MoveTo},
-            execute,
-            style::{Attribute, Print, SetAttribute},
-            terminal::{Clear, ClearType},
-        };
-        let sample = "╭─╮│╰─╯";
-        if self.size()?.width <= 2 * sample.chars().count() as u16 {
-            return Ok(());
-        }
-        execute!(
-            self,
-            MoveTo(0, 0),
-            SetAttribute(Attribute::Hidden),
-            Print(sample),
-            SetAttribute(Attribute::Reset)
-        )?;
-        let end = position();
-        execute!(self, MoveTo(0, 0), Clear(ClearType::CurrentLine))?;
-        self.join_rules = end.ok() == Some((sample.chars().count() as u16, 0));
-        Ok(())
+    pub fn set_overlay(&mut self, visible: bool) {
+        self.protect_overlay = visible;
     }
 }
 
@@ -55,18 +34,15 @@ impl<W: Write> Write for TerminalBackend<W> {
     }
 }
 
-// Keep adjacent box strokes together only after verifying single-column
-// advances. Re-anchor after other Unicode, including the Chinese title.
+// End each run after a non-ASCII cell, so the next run starts with an
+// explicit cursor move even when the terminal measures that cell differently.
 fn for_each_run<'a>(
-    join_rules: bool,
     content: impl Iterator<Item = (u16, u16, &'a Cell)>,
     mut draw: impl FnMut(&[(u16, u16, &'a Cell)]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut run = Vec::new();
     for cell in content {
-        let symbol = cell.2.symbol();
-        let stroke = join_rules && matches!(symbol, "╭" | "╮" | "╰" | "╯" | "─" | "│");
-        let reposition_after = !symbol.is_ascii() && !stroke;
+        let reposition_after = !cell.2.symbol().is_ascii();
         run.push(cell);
         if reposition_after {
             draw(&run)?;
@@ -84,9 +60,12 @@ impl<W: Write> Backend for TerminalBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        for_each_run(self.join_rules, content, |run| {
-            self.inner.draw(run.iter().copied())
-        })?;
+        // Use Ratatui's native draw path for the editor. Only overlays need
+        // extra cursor anchors where their edges cover wide chat text.
+        if !self.protect_overlay {
+            return self.inner.draw(content);
+        }
+        for_each_run(content, |run| self.inner.draw(run.iter().copied()))?;
         Ok(())
     }
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
@@ -132,51 +111,55 @@ mod tests {
         let mut ascii = Cell::default();
         ascii.set_symbol("A");
         let mut runs = Vec::new();
-        for_each_run(
-            true,
-            [(0, 0, &unicode), (1, 0, &ascii)].into_iter(),
-            |run| {
-                runs.push(run.iter().map(|(x, _, _)| *x).collect::<Vec<_>>());
-                Ok(())
-            },
-        )
+        for_each_run([(0, 0, &unicode), (1, 0, &ascii)].into_iter(), |run| {
+            runs.push(run.iter().map(|(x, _, _)| *x).collect::<Vec<_>>());
+            Ok(())
+        })
         .unwrap();
         assert_eq!(runs, vec![vec![0], vec![1]]);
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn only_joins_rules_measured_as_single_columns() {
-        for join in [false, true] {
-            let mut bytes = Vec::new();
-            let mut backend = TerminalBackend::new(&mut bytes);
-            backend.join_rules = join;
-            let cells = ["╭", "─", "消", "息", "─", "╮", "╰", "─", "╯"].map(Cell::new);
-            let positions = [
-                (2, 0),
-                (3, 0),
-                (4, 0),
-                (6, 0),
-                (8, 0),
-                (9, 0),
-                (2, 2),
-                (3, 2),
-                (4, 2),
-            ];
-            backend
-                .draw(
-                    positions
-                        .into_iter()
-                        .zip(&cells)
-                        .map(|((x, y), cell)| (x, y, cell)),
-                )
-                .unwrap();
-            let output = String::from_utf8(bytes).unwrap();
-            assert_eq!(output.contains("╭─"), join);
-            assert_eq!(output.contains("─╮"), join);
-            assert_eq!(output.contains("╰─╯"), join);
-            assert!(output.contains("\x1b[1;9H"));
-            assert!(output.contains("\x1b[3;3H"));
+    fn editor_matches_native_backend_before_and_after_overlay() {
+        let cells = [
+            "╭", " ", "消", "息", " ", "─", "╮", "│", "›", "│", "╰", "─", "╯",
+        ]
+        .map(Cell::new);
+        let positions = [
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (6, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (2, 1),
+            (3, 1),
+            (10, 1),
+            (2, 2),
+            (3, 2),
+            (10, 2),
+        ];
+        let content = || {
+            positions
+                .into_iter()
+                .zip(&cells)
+                .map(|((x, y), cell)| (x, y, cell))
+        };
+        let mut expected = Vec::new();
+        CrosstermBackend::new(&mut expected)
+            .draw(content())
+            .unwrap();
+        for after_overlay in [false, true] {
+            let mut actual = Vec::new();
+            let mut backend = TerminalBackend::new(&mut actual);
+            if after_overlay {
+                backend.set_overlay(true);
+                backend.set_overlay(false);
+            }
+            backend.draw(content()).unwrap();
+            assert_eq!(actual, expected);
         }
     }
 
@@ -185,6 +168,7 @@ mod tests {
     fn positions_output_after_unicode_even_when_cells_are_adjacent() {
         let mut bytes = Vec::new();
         let mut backend = TerminalBackend::new(&mut bytes);
+        backend.set_overlay(true);
         let mut a = Cell::default();
         a.set_symbol("✳");
         let mut b = Cell::default();

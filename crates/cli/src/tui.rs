@@ -10,9 +10,9 @@ use crate::terminal_backend::TerminalBackend;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -249,6 +249,15 @@ impl ScrollState {
 }
 
 impl App {
+    fn modal_open(&self) -> bool {
+        self.approval.is_some()
+            || self.help
+            || self.picker.is_some()
+            || self.provider_form.is_some()
+            || self.model_picker.is_some()
+            || self.connect_picker.is_some()
+    }
+
     fn stop_turn(&self) -> bool {
         if let Some(cancel) = &self.cancel_turn {
             let _ = cancel.send(true);
@@ -928,6 +937,14 @@ fn stop_message(stop: &storage::session::StopRecord) -> Message {
     }
 }
 
+// Wheel events only need normal tracking and SGR coordinates. Requesting
+// every pointer motion (1003) can leak partial reports into the editor.
+#[cfg(not(windows))]
+const ENABLE_SCROLL: crossterm::style::Print<&str> =
+    crossterm::style::Print("\x1b[?1000h\x1b[?1006h");
+#[cfg(windows)]
+const ENABLE_SCROLL: crossterm::event::EnableMouseCapture = crossterm::event::EnableMouseCapture;
+
 struct Screen {
     terminal: Terminal<TerminalBackend<Stdout>>,
     keyboard_enhanced: bool,
@@ -940,7 +957,7 @@ impl Screen {
             stdout,
             EnterAlternateScreen,
             EnableBracketedPaste,
-            EnableMouseCapture
+            ENABLE_SCROLL
         ) {
             let _ = execute!(
                 stdout,
@@ -953,12 +970,8 @@ impl Screen {
         }
         match Terminal::new(TerminalBackend::new(stdout)) {
             Ok(mut terminal) => {
-                let keyboard = crossterm::terminal::supports_keyboard_enhancement();
-                // Avoid a second query on terminals that already timed out.
-                if cfg!(windows) || keyboard.is_ok() {
-                    let _ = terminal.backend_mut().measure_rules();
-                }
-                let keyboard_enhanced = keyboard.unwrap_or(false)
+                let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
+                    .unwrap_or(false)
                     && execute!(
                         terminal.backend_mut(),
                         PushKeyboardEnhancementFlags(
@@ -1128,6 +1141,8 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
+        let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
+        screen.terminal.backend_mut().set_overlay(overlay);
         screen.terminal.draw(|frame| draw(frame, &mut app))?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
@@ -1478,16 +1493,7 @@ pub fn interactive(
                     _ => {}
                 }
             }
-            Event::Mouse(mouse)
-                if app.approval.is_none()
-                    && !app.help
-                    && app.picker.is_none()
-                    && app.provider_form.is_none()
-                    && app.model_picker.is_none()
-                    && app.connect_picker.is_none() =>
-            {
-                handle_mouse(&mut app, mouse.kind)
-            }
+            Event::Mouse(mouse) if !app.modal_open() => handle_mouse(&mut app, mouse.kind),
             _ => {}
         }
     }
