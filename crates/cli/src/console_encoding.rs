@@ -12,6 +12,14 @@ pub struct ConsoleEncoding {
 }
 
 impl ConsoleEncoding {
+    pub fn msys_gbk(&self) -> bool {
+        self.output == Some(936)
+            && (std::env::var_os("MSYSTEM").is_some()
+                || std::env::var("TERM_PROGRAM")
+                    .is_ok_and(|name| name.eq_ignore_ascii_case("mintty")))
+            && std::env::var_os("WT_SESSION").is_none()
+    }
+
     pub fn utf8() -> Self {
         Self {
             input: switch(GetConsoleCP, SetConsoleCP),
