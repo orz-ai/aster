@@ -1055,6 +1055,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_shell_runs_locally_with_user_permissions() {
+        let base = std::env::temp_dir().join(format!("aster-local-shell-{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let access = FileAccess::new(&work, &[], &[]).unwrap();
+        assert!(access.write(&work, "../outside/result", "no").is_err());
+        #[cfg(windows)]
+        let command = "Set-Content -NoNewline -Path ../outside/result -Value ok";
+        #[cfg(not(windows))]
+        let command = "printf ok > ../outside/result";
+        let output = execute_with_access(
+            &access,
+            &work,
+            "bash",
+            &json!({"command": command}),
+            ShellSandbox::default(),
+        )
+        .await
+        .unwrap();
+        assert!(output.starts_with("exit code: 0"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("result")).unwrap(),
+            "ok"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn edit_requires_a_unique_match() {
         let dir = std::env::temp_dir().join(format!("aster-tools-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

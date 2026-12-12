@@ -56,7 +56,7 @@ struct Cli {
     /// Set allowed file-tool write directories (repeatable; default: working directory).
     #[arg(long, global = true, value_name = "DIR")]
     write_dir: Vec<PathBuf>,
-    /// Isolate shell commands with read-only host directories (Linux only).
+    /// Shell mode: off runs locally with user permissions (default); restricted uses Linux isolation.
     #[arg(long, global = true, default_value = "off", value_parser = ["off", "restricted"])]
     sandbox: String,
     /// Allow IPv4/IPv6 networking in restricted mode (Unix sockets remain disabled).
@@ -310,5 +310,17 @@ fn print_harness_event(event: domain::HarnessEvent) {
             ..
         } => eprintln!("{output}"),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod cli_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn shell_runs_without_sandbox_by_default() {
+        let cli = Cli::try_parse_from(["aster"]).unwrap();
+        assert_eq!(shell_sandbox(&cli).unwrap(), runtime::ShellSandbox::Off);
+        assert_eq!(approval_policy(&cli.approval), runtime::ApprovalPolicy::Ask);
     }
 }

@@ -96,7 +96,7 @@ cargo run --locked -p cli -- ask "Explain Rust ownership in one sentence."
 
 ## Safety and permissions
 
-Interactive writes, edits, and shell commands require approval by default. The optional Linux sandbox has separate filesystem and network limits.
+Interactive writes, edits, and shell commands require approval by default. Shell sandboxing is off by default: approved commands run locally with the current user's permissions, can access files and networking available to that user, and are not constrained by `--read-dir` / `--write-dir`. The Linux sandbox below can be enabled explicitly when isolation is needed.
 
 <details>
 <summary><strong>Approval policies and file access</strong></summary>

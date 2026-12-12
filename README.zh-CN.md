@@ -96,7 +96,7 @@ cargo run --locked -p cli -- ask "用一句话解释 Rust 所有权。"
 
 ## 安全与权限
 
-交互模式下，写入、编辑和命令执行默认需要确认。可选的 Linux 沙箱有独立的文件与网络限制。
+交互模式下，写入、编辑和命令执行默认需要确认。默认不启用命令沙箱：获准的 shell 命令在本机以当前用户权限运行，可读写用户有权限访问的目录并使用网络，`--read-dir` / `--write-dir` 不限制 shell。需要隔离时，可显式启用下方的 Linux 沙箱。
 
 <details>
 <summary><strong>审批策略与文件访问范围</strong></summary>
