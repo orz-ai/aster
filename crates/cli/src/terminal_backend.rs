@@ -7,20 +7,30 @@ use ratatui::{
     layout::{Position, Size},
 };
 
-pub struct TerminalBackend<W: Write>(CrosstermBackend<W>);
+pub struct TerminalBackend<W: Write> {
+    inner: CrosstermBackend<W>,
+    protect_overlay: bool,
+}
 
 impl<W: Write> TerminalBackend<W> {
     pub fn new(writer: W) -> Self {
-        Self(CrosstermBackend::new(writer))
+        Self {
+            inner: CrosstermBackend::new(writer),
+            protect_overlay: false,
+        }
+    }
+
+    pub fn set_overlay(&mut self, visible: bool) {
+        self.protect_overlay = visible;
     }
 }
 
 impl<W: Write> Write for TerminalBackend<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.inner.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.0)
+        Write::flush(&mut self.inner)
     }
 }
 
@@ -50,38 +60,43 @@ impl<W: Write> Backend for TerminalBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        for_each_run(content, |run| self.0.draw(run.iter().copied()))?;
+        // Use Ratatui's native draw path for the editor. Only overlays need
+        // extra cursor anchors where their edges cover wide chat text.
+        if !self.protect_overlay {
+            return self.inner.draw(content);
+        }
+        for_each_run(content, |run| self.inner.draw(run.iter().copied()))?;
         Ok(())
     }
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.0.append_lines(n)
+        self.inner.append_lines(n)
     }
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.0.hide_cursor()
+        self.inner.hide_cursor()
     }
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.0.show_cursor()
+        self.inner.show_cursor()
     }
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        self.0.get_cursor_position()
+        self.inner.get_cursor_position()
     }
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        self.0.set_cursor_position(position)
+        self.inner.set_cursor_position(position)
     }
     fn clear(&mut self) -> io::Result<()> {
-        self.0.clear()
+        self.inner.clear()
     }
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.0.clear_region(clear_type)
+        self.inner.clear_region(clear_type)
     }
     fn size(&self) -> io::Result<Size> {
-        self.0.size()
+        self.inner.size()
     }
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        self.0.window_size()
+        self.inner.window_size()
     }
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.0)
+        Backend::flush(&mut self.inner)
     }
 }
 
@@ -106,9 +121,54 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn editor_matches_native_backend_before_and_after_overlay() {
+        let cells = [
+            "╭", " ", "消", "息", " ", "─", "╮", "│", "›", "│", "╰", "─", "╯",
+        ]
+        .map(Cell::new);
+        let positions = [
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (6, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (2, 1),
+            (3, 1),
+            (10, 1),
+            (2, 2),
+            (3, 2),
+            (10, 2),
+        ];
+        let content = || {
+            positions
+                .into_iter()
+                .zip(&cells)
+                .map(|((x, y), cell)| (x, y, cell))
+        };
+        let mut expected = Vec::new();
+        CrosstermBackend::new(&mut expected)
+            .draw(content())
+            .unwrap();
+        for after_overlay in [false, true] {
+            let mut actual = Vec::new();
+            let mut backend = TerminalBackend::new(&mut actual);
+            if after_overlay {
+                backend.set_overlay(true);
+                backend.set_overlay(false);
+            }
+            backend.draw(content()).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn positions_output_after_unicode_even_when_cells_are_adjacent() {
         let mut bytes = Vec::new();
         let mut backend = TerminalBackend::new(&mut bytes);
+        backend.set_overlay(true);
         let mut a = Cell::default();
         a.set_symbol("✳");
         let mut b = Cell::default();

@@ -10,9 +10,9 @@ use crate::terminal_backend::TerminalBackend;
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
+        KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -249,6 +249,15 @@ impl ScrollState {
 }
 
 impl App {
+    fn modal_open(&self) -> bool {
+        self.approval.is_some()
+            || self.help
+            || self.picker.is_some()
+            || self.provider_form.is_some()
+            || self.model_picker.is_some()
+            || self.connect_picker.is_some()
+    }
+
     fn stop_turn(&self) -> bool {
         if let Some(cancel) = &self.cancel_turn {
             let _ = cancel.send(true);
@@ -928,6 +937,20 @@ fn stop_message(stop: &storage::session::StopRecord) -> Message {
     }
 }
 
+// Wheel events only need normal tracking and SGR coordinates. Requesting
+// every pointer motion (1003) can leak partial reports into the editor.
+#[cfg(not(windows))]
+const ENABLE_SCROLL: crossterm::style::Print<&str> =
+    crossterm::style::Print("\x1b[?1000h\x1b[?1006h");
+#[cfg(windows)]
+const ENABLE_SCROLL: crossterm::event::EnableMouseCapture = crossterm::event::EnableMouseCapture;
+
+#[derive(Clone, Copy, Default)]
+struct TerminalProfile {
+    web_shell: bool,
+    msys_gbk: bool,
+}
+
 struct Screen {
     terminal: Terminal<TerminalBackend<Stdout>>,
     keyboard_enhanced: bool,
@@ -939,8 +962,9 @@ impl Screen {
         if let Err(error) = execute!(
             stdout,
             EnterAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             EnableBracketedPaste,
-            EnableMouseCapture
+            ENABLE_SCROLL
         ) {
             let _ = execute!(
                 stdout,
@@ -1114,7 +1138,28 @@ pub fn interactive(
             }
         }
     });
+    #[cfg(windows)]
+    let encoding = crate::console_encoding::ConsoleEncoding::utf8();
     let mut screen = Screen::open()?;
+    let web_shell = cfg!(target_os = "linux")
+        && std::path::Path::new("/run/codex-environment").is_dir()
+        && [
+            "SSH_CONNECTION",
+            "SSH_TTY",
+            "WT_SESSION",
+            "VSCODE_PID",
+            "TMUX",
+            "STY",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none());
+    let profile = TerminalProfile {
+        web_shell,
+        #[cfg(windows)]
+        msys_gbk: encoding.msys_gbk(),
+        #[cfg(not(windows))]
+        msys_gbk: false,
+    };
     if let Some(prompt) = initial {
         app.input = prompt;
         app.cursor = app.input.len();
@@ -1124,7 +1169,11 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
-        screen.terminal.draw(|frame| draw(frame, &mut app))?;
+        let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
+        screen.terminal.backend_mut().set_overlay(overlay);
+        screen
+            .terminal
+            .draw(|frame| draw_ui(frame, &mut app, profile))?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
@@ -1474,16 +1523,7 @@ pub fn interactive(
                     _ => {}
                 }
             }
-            Event::Mouse(mouse)
-                if app.approval.is_none()
-                    && !app.help
-                    && app.picker.is_none()
-                    && app.provider_form.is_none()
-                    && app.model_picker.is_none()
-                    && app.connect_picker.is_none() =>
-            {
-                handle_mouse(&mut app, mouse.kind)
-            }
+            Event::Mouse(mouse) if !app.modal_open() => handle_mouse(&mut app, mouse.kind),
             _ => {}
         }
     }
@@ -1615,7 +1655,19 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     Line::from(spans)
 }
 
+#[cfg(test)]
 fn draw(frame: &mut Frame, app: &mut App) {
+    draw_ui(frame, app, TerminalProfile::default());
+}
+
+fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
+    let TerminalProfile {
+        web_shell,
+        msys_gbk,
+    } = profile;
+    // Only substitute UI decorations missing from CP936. Keep message
+    // text, editable input and the representable rounded border intact.
+    let marker = if msys_gbk { ">" } else { "›" };
     let popup_fg = Color::Rgb(230, 234, 235);
     let popup_bg = Color::Rgb(30, 34, 36);
     let area = frame.area();
@@ -1656,7 +1708,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let muted = Color::Rgb(130, 140, 145);
     let title = Line::from(vec![
         Span::styled(
-            " ✳ ASTER ",
+            if msys_gbk { " * ASTER " } else { " ✳ ASTER " },
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
         Span::styled("  /  对话", Style::default().fg(muted)),
@@ -1678,12 +1730,15 @@ fn draw(frame: &mut Frame, app: &mut App) {
     for message in &app.messages {
         let (label, color) = match message.role {
             Role::User => ("●  你", accent),
-            Role::Assistant => ("✳  Aster", Color::Cyan),
+            Role::Assistant => (if msys_gbk { "*  Aster" } else { "✳  Aster" }, Color::Cyan),
             Role::Tool => ("◇  工具", Color::Yellow),
             Role::ToolError => ("×  工具失败", Color::Rgb(205, 65, 65)),
             Role::Notice => ("·  信息", Color::Rgb(52, 121, 166)),
             Role::Status => ("◇  状态", Color::Rgb(52, 121, 166)),
-            Role::Success => ("✓  完成", Color::Rgb(35, 132, 97)),
+            Role::Success => (
+                if msys_gbk { "+  完成" } else { "✓  完成" },
+                Color::Rgb(35, 132, 97),
+            ),
             Role::Warning => ("!  注意", Color::Rgb(160, 101, 0)),
             Role::Error => ("×  错误", Color::Rgb(205, 65, 65)),
         };
@@ -1710,14 +1765,16 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if app.busy {
-        lines.push(Line::from(Span::styled(
-            if app.cancel_turn.is_some() {
-                "  ✳ 正在处理…  ·  Esc 停止"
-            } else {
-                "  ✳ 正在处理…"
-            },
+        let star = if msys_gbk { "*" } else { "✳" };
+        let hint = if app.cancel_turn.is_some() {
+            "  ·  Esc 停止"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(
+            format!("  {star} 正在处理…{hint}"),
             Style::default().fg(accent),
-        )));
+        ));
     }
     let visible = layout[1].height as usize;
     app.scroll.update(lines.len(), visible, width);
@@ -1734,7 +1791,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 r"    / /| | \__ \  / /  / __/  / /_/ / ",
                 r"   / ___ |___/ / / /  / /___ / _, _/  ",
                 r"  /_/  |_/____/ /_/  /_____//_/ |_|   ",
-                "   ░░   ░░░░░  ░░░  ░░░░░  ░░  ░░  ",
+                if msys_gbk {
+                    "   ▓▓   ▓▓▓▓▓  ▓▓▓  ▓▓▓▓▓  ▓▓  ▓▓  "
+                } else {
+                    "   ░░   ░░░░░  ░░░  ░░░░░  ░░  ░░  "
+                },
                 "",
                 "你的本地编程助手",
             ]
@@ -1775,17 +1836,35 @@ fn draw(frame: &mut Frame, app: &mut App) {
             layout[1],
         );
     }
+    let editor = layout[2];
+    let title = if app.busy {
+        " 消息 · 正在处理 "
+    } else {
+        " 消息 "
+    };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
-        .title(if app.busy {
-            " 消息 · 正在处理 "
-        } else {
-            " 消息 "
-        });
-    let inner = input_block.inner(layout[2]);
-    frame.render_widget(input_block, layout[2]);
+        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }));
+    let inner = input_block.inner(editor);
+    // The cloud web shell draws the upper arcs one cell outside the sides.
+    // Inset the title row as a unit so the label retains its padding.
+    if web_shell && editor.height >= 3 && usize::from(editor.width) >= title.width() + 4 {
+        let sides = Borders::LEFT | Borders::RIGHT;
+        frame.render_widget(
+            input_block
+                .clone()
+                .borders(sides | Borders::TOP)
+                .title(title),
+            Rect::new(editor.x + 1, editor.y, editor.width - 2, 1),
+        );
+        frame.render_widget(
+            input_block.borders(sides | Borders::BOTTOM),
+            Rect::new(editor.x, editor.y + 1, editor.width, editor.height - 1),
+        );
+    } else {
+        frame.render_widget(input_block.title(title), editor);
+    }
     let prompt = if app.input.is_empty() {
         "输入消息，或输入 / 查看命令"
     } else {
@@ -1801,9 +1880,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .map(|(i, text)| {
             Line::from(vec![
                 Span::styled(
-                    if i == 0 { "› " } else { "  " },
+                    if i == 0 { marker } else { " " },
                     Style::default().fg(accent),
                 ),
+                Span::raw(" "),
                 Span::styled(
                     text,
                     if app.input.is_empty() {
@@ -1864,7 +1944,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                         format!(
                             "{} {command:<12} {description}",
                             if index == app.slash_selected {
-                                "›"
+                                marker
                             } else {
                                 " "
                             }
@@ -1903,7 +1983,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
         let mut lines = vec![Line::from("")];
         for (index, label) in choices.iter().enumerate() {
             lines.push(Line::styled(
-                format!("  {} {}", if index == selected { "›" } else { " " }, label),
+                format!(
+                    "  {} {}",
+                    if index == selected { marker } else { " " },
+                    label
+                ),
                 if index == selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
@@ -1942,10 +2026,14 @@ fn draw(frame: &mut Frame, app: &mut App) {
             lines.push(Line::from("没有匹配的会话"));
         }
         for (index, item) in matches.iter().enumerate().skip(start).take(visible) {
-            let marker = if index == picker.selected { "›" } else { " " };
+            let prefix = if index == picker.selected {
+                marker
+            } else {
+                " "
+            };
             let title: String = item.title.chars().take(45).collect();
             lines.push(Line::styled(
-                format!("{marker} {title}  [{}]", &item.id[..8]),
+                format!("{prefix} {title}  [{}]", &item.id[..8]),
                 if index == picker.selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
@@ -1992,7 +2080,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             lines.push(Line::styled(
                 format!(
                     "{} {}: {}",
-                    if i == form.field { "›" } else { " " },
+                    if i == form.field { marker } else { " " },
                     label,
                     value
                 ),
@@ -2053,7 +2141,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
             lines.push(Line::styled(
                 format!(
                     "{} {}{}",
-                    if index == picker.selected { "›" } else { " " },
+                    if index == picker.selected {
+                        marker
+                    } else {
+                        " "
+                    },
                     name,
                     default
                 ),
@@ -2127,7 +2219,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 format!(
                     "{} {choice}",
                     if index == approval.selected {
-                        "›"
+                        marker
                     } else {
                         " "
                     }
@@ -2611,6 +2703,56 @@ mod tests {
         let input_row = rows.iter().position(|row| row.contains('消')).unwrap();
         assert!(logo_row < input_row);
         let original_screen = terminal.backend().buffer().clone();
+        let y = input_row as u16;
+        for (x, top, bottom) in [(2, "╭", "╰"), (77, "╮", "╯")] {
+            assert_eq!(original_screen[(x, y)].symbol(), top);
+            assert_eq!(original_screen[(x, y + 1)].symbol(), "│");
+            assert_eq!(original_screen[(x, y + 2)].symbol(), bottom);
+        }
+        let mut web = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        web.draw(|f| {
+            draw_ui(
+                f,
+                &mut app,
+                TerminalProfile {
+                    web_shell: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let corrected = web.backend().buffer();
+        assert_eq!(corrected[(2, y)].symbol(), " ");
+        assert_eq!(corrected[(3, y)].symbol(), "╭");
+        assert_eq!(corrected[(4, y)].symbol(), " ");
+        assert_eq!(corrected[(5, y)].symbol(), "消");
+        assert_eq!(corrected[(7, y)].symbol(), "息");
+        assert_eq!(corrected[(76, y)].symbol(), "╮");
+        assert_eq!(corrected[(77, y)].symbol(), " ");
+        for x in 0..80 {
+            for row in [y + 1, y + 2] {
+                assert_eq!(corrected[(x, row)], original_screen[(x, row)]);
+            }
+        }
+        let mut git_bash = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        git_bash
+            .draw(|f| {
+                draw_ui(
+                    f,
+                    &mut app,
+                    TerminalProfile {
+                        msys_gbk: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let gbk = git_bash.backend().buffer();
+        assert_eq!(gbk[(2, y)].symbol(), "╭");
+        assert_eq!(gbk[(77, y)].symbol(), "╮");
+        assert_eq!(gbk[(3, y + 1)].symbol(), ">");
+        assert!(gbk.content().iter().any(|c| c.symbol() == "▓"));
+        assert!(gbk.content().iter().any(|c| c.symbol() == "好"));
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
             runtime::ApprovalRequest {

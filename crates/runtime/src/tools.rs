@@ -177,16 +177,16 @@ async fn execute_with_timeout(
                 (Ok(()), Ok(Ok(_))) => "tool process exited after cleanup; detached or reparented background tasks cannot be verified".to_owned(),
                 (cleanup, reaped) => format!("WARNING: cleanup failed or process exit could not be confirmed (cleanup: {}; wait: {}); background tasks may still be running", cleanup.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()), match reaped { Ok(Ok(_)) => "exited".to_owned(), Ok(Err(e)) => e.to_string(), Err(_) => "timed out".to_owned() }),
             };
-            let mut verification = remaining_processes(pid);
+            let verification = remaining_processes(pid);
             #[cfg(target_os = "linux")]
-            {
+            let verification = {
                 let survivors = surviving_descendants(&descendants);
-                if !survivors.is_empty() {
-                    verification.push_str(&format!(
-                        "; WARNING: tracked descendant PIDs still running: {survivors:?}"
-                    ));
+                if survivors.is_empty() {
+                    verification
+                } else {
+                    format!("{verification}; WARNING: tracked descendant PIDs still running: {survivors:?}")
                 }
-            }
+            };
             return Err(CommandStop {
                 cleanup_failed: cleanup_failed || verification.contains("WARNING:"),
                 detail: format!("Command {reason} (root PID {pid}): {detail}; {verification}"),

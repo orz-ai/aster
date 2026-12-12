@@ -1,5 +1,9 @@
 mod agent;
 mod chatgpt;
+#[cfg(windows)]
+mod console_encoding;
+#[cfg(any(windows, test))]
+mod git_bash;
 mod markdown;
 mod model_catalog;
 mod providers;
@@ -81,12 +85,15 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Resolve the terminal adapter before loading any project-local .env.
+    #[cfg(windows)]
+    git_bash::bridge_if_needed(&cli)?;
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
     if cli.context_window.is_some_and(|n| n < 1024) {
         anyhow::bail!("--context-window must be at least 1024");
     }

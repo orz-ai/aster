@@ -460,6 +460,7 @@ dependencies = [
  "httpdate",
  "reqwest",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
@@ -846,6 +847,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4672,6 +4674,7 @@ dependencies = [
  "dunce",
  "libc",
  "serde_json",
+ "sha2",
  "storage",
  "time",
  "tokio",
