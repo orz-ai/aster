@@ -1132,6 +1132,18 @@ pub fn interactive(
         }
     });
     let mut screen = Screen::open()?;
+    let web_shell = cfg!(target_os = "linux")
+        && std::path::Path::new("/run/codex-environment").is_dir()
+        && [
+            "SSH_CONNECTION",
+            "SSH_TTY",
+            "WT_SESSION",
+            "VSCODE_PID",
+            "TMUX",
+            "STY",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none());
     if let Some(prompt) = initial {
         app.input = prompt;
         app.cursor = app.input.len();
@@ -1143,7 +1155,9 @@ pub fn interactive(
         }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
         screen.terminal.backend_mut().set_overlay(overlay);
-        screen.terminal.draw(|frame| draw(frame, &mut app))?;
+        screen
+            .terminal
+            .draw(|frame| draw_ui(frame, &mut app, web_shell))?;
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
@@ -1625,7 +1639,12 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     Line::from(spans)
 }
 
+#[cfg(test)]
 fn draw(frame: &mut Frame, app: &mut App) {
+    draw_ui(frame, app, false);
+}
+
+fn draw_ui(frame: &mut Frame, app: &mut App, web_shell: bool) {
     let popup_fg = Color::Rgb(230, 234, 235);
     let popup_bg = Color::Rgb(30, 34, 36);
     let area = frame.area();
@@ -1785,17 +1804,35 @@ fn draw(frame: &mut Frame, app: &mut App) {
             layout[1],
         );
     }
+    let editor = layout[2];
+    let title = if app.busy {
+        " 消息 · 正在处理 "
+    } else {
+        " 消息 "
+    };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }))
-        .title(if app.busy {
-            " 消息 · 正在处理 "
-        } else {
-            " 消息 "
-        });
-    let inner = input_block.inner(layout[2]);
-    frame.render_widget(input_block, layout[2]);
+        .border_style(Style::default().fg(if app.busy { Color::DarkGray } else { accent }));
+    let inner = input_block.inner(editor);
+    // The cloud web shell draws the upper arcs one cell outside the sides.
+    // Inset the title row as a unit so the label retains its padding.
+    if web_shell && editor.height >= 3 && usize::from(editor.width) >= title.width() + 4 {
+        let sides = Borders::LEFT | Borders::RIGHT;
+        frame.render_widget(
+            input_block
+                .clone()
+                .borders(sides | Borders::TOP)
+                .title(title),
+            Rect::new(editor.x + 1, editor.y, editor.width - 2, 1),
+        );
+        frame.render_widget(
+            input_block.borders(sides | Borders::BOTTOM),
+            Rect::new(editor.x, editor.y + 1, editor.width, editor.height - 1),
+        );
+    } else {
+        frame.render_widget(input_block.title(title), editor);
+    }
     let prompt = if app.input.is_empty() {
         "输入消息，或输入 / 查看命令"
     } else {
@@ -2626,6 +2663,21 @@ mod tests {
             assert_eq!(original_screen[(x, y)].symbol(), top);
             assert_eq!(original_screen[(x, y + 1)].symbol(), "│");
             assert_eq!(original_screen[(x, y + 2)].symbol(), bottom);
+        }
+        let mut web = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        web.draw(|f| draw_ui(f, &mut app, true)).unwrap();
+        let corrected = web.backend().buffer();
+        assert_eq!(corrected[(2, y)].symbol(), " ");
+        assert_eq!(corrected[(3, y)].symbol(), "╭");
+        assert_eq!(corrected[(4, y)].symbol(), " ");
+        assert_eq!(corrected[(5, y)].symbol(), "消");
+        assert_eq!(corrected[(7, y)].symbol(), "息");
+        assert_eq!(corrected[(76, y)].symbol(), "╮");
+        assert_eq!(corrected[(77, y)].symbol(), " ");
+        for x in 0..80 {
+            for row in [y + 1, y + 2] {
+                assert_eq!(corrected[(x, row)], original_screen[(x, row)]);
+            }
         }
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
