@@ -110,6 +110,12 @@ pub enum BackendError {
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    /// Stable non-secret identity for derived context caches; None disables
+    /// persistence and reuse across provider replacements or restarts.
+    fn context_cache_identity(&self) -> Option<String> {
+        None
+    }
+
     async fn complete(
         &self,
         request: ModelRequest,

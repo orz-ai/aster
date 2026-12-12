@@ -460,6 +460,7 @@ dependencies = [
  "httpdate",
  "reqwest",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
@@ -4672,6 +4673,7 @@ dependencies = [
  "dunce",
  "libc",
  "serde_json",
+ "sha2",
  "storage",
  "time",
  "tokio",

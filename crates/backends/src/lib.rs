@@ -10,6 +10,12 @@ use domain::{
     ModelRequest, ModelResponse, OutputHandler, ToolCall,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+fn context_identity(parts: &[&str]) -> String {
+    let bytes = serde_json::to_vec(parts).expect("string identity can be serialized");
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 /// OpenAI-compatible transport, shared by interactive and one-shot agents.
 pub struct OpenAiProvider {
@@ -73,6 +79,11 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
+    fn context_cache_identity(&self) -> Option<String> {
+        (!self.model.is_empty())
+            .then(|| context_identity(&["chat-completions", &self.base_url, &self.model]))
+    }
+
     async fn complete(
         &self,
         request: ModelRequest,
@@ -204,6 +215,21 @@ impl AgentRunner for MockAgent {
 mod tests {
     use super::*;
     use domain::ToolResult;
+
+    #[test]
+    fn context_cache_identity_hides_endpoint_and_changes_with_model() {
+        let url = "https://example.invalid/v1?token=private-value";
+        let first =
+            OpenAiProvider::new("model-a".into(), url.into(), Some("secret-key".into())).unwrap();
+        let same =
+            OpenAiProvider::new("model-a".into(), url.into(), Some("another-key".into())).unwrap();
+        let other = OpenAiProvider::new("model-b".into(), url.into(), None).unwrap();
+        let id = first.context_cache_identity().unwrap();
+        assert_eq!(id, same.context_cache_identity().unwrap());
+        assert_ne!(id, other.context_cache_identity().unwrap());
+        assert!(!id.contains("private-value"));
+        assert!(!id.contains("secret-key"));
+    }
 
     #[tokio::test]
     async fn connection_error_includes_cause_without_request_url() {

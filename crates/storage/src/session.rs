@@ -25,6 +25,17 @@ pub struct StopRecord {
     pub detail: String,
 }
 
+/// A derived cache. Original messages remain the source of truth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextSummary {
+    pub version: u32,
+    pub cut: usize,
+    pub text: String,
+    pub source_hash: String,
+    pub summary_hash: String,
+    pub identity_hash: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
@@ -32,6 +43,8 @@ pub struct Session {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub stops: Vec<StopRecord>,
+    #[serde(default)]
+    pub context_summary: Option<ContextSummary>,
     #[serde(default)]
     pub model_selection: Option<Value>,
 }
@@ -43,6 +56,7 @@ impl Session {
             cwd,
             messages: Vec::new(),
             stops: Vec::new(),
+            context_summary: None,
             model_selection: None,
         }
     }
@@ -66,6 +80,7 @@ impl Session {
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
+                context_summary: None,
                 model_selection: value
                     .get("model_selection")
                     .filter(|v| !v.is_null())
@@ -86,6 +101,7 @@ impl Session {
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
             stops: Vec::new(),
+            context_summary: None,
             model_selection: None,
         };
         for line in lines {
@@ -111,6 +127,10 @@ impl Session {
                     .stops
                     .push(serde_json::from_value(record["stop"].clone())?);
             }
+            if record["type"] == "context_summary" {
+                // A malformed derived cache must not make the original conversation unreadable.
+                session.context_summary = serde_json::from_value(record["summary"].clone()).ok();
+            }
             if record["type"] == "model_selection" {
                 session.model_selection = record.get("selection").cloned();
             }
@@ -125,9 +145,14 @@ impl Session {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(directory)?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(path)
             .with_context(|| format!("create session {}", path.display()))?;
         write_record(
@@ -142,6 +167,12 @@ impl Session {
         }
         for stop in &self.stops {
             write_record(&mut file, &json!({"type":"stop", "stop":stop}))?;
+        }
+        if let Some(summary) = &self.context_summary {
+            write_record(
+                &mut file,
+                &json!({"type":"context_summary", "summary":summary}),
+            )?;
         }
         if let Some(selection) = &self.model_selection {
             write_record(
@@ -166,6 +197,23 @@ impl Session {
     pub fn append_stop(path: &Path, stop: &StopRecord) -> Result<()> {
         let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
         write_record(&mut file, &json!({"type":"stop", "stop":stop}))
+    }
+
+    pub fn append_context_summary(path: &Path, summary: &ContextSummary) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode();
+            if mode & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(mode & !0o077))
+                    .context("cannot make session log private before saving context summary")?;
+            }
+        }
+        write_record(
+            &mut file,
+            &json!({"type":"context_summary", "summary":summary}),
+        )
     }
 
     pub fn append_selection(path: &Path, selection: &Value) -> Result<()> {
@@ -297,6 +345,58 @@ pub fn latest(directory: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_context_cache_does_not_lose_session_history() {
+        let dir = std::env::temp_dir().join(format!("aster-summary-record-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        let session = Session::new(dir.clone());
+        session.create_log(&path).unwrap();
+        let message = Message::User {
+            text: "preserve this".into(),
+        };
+        Session::append(&path, &message).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write_record(
+            &mut file,
+            &json!({"type":"context_summary", "summary":{"cut":"invalid"}}),
+        )
+        .unwrap();
+        let restored = Session::load(&path).unwrap();
+        assert_eq!(restored.messages, vec![message]);
+        assert!(restored.context_summary.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisting_summary_makes_legacy_log_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aster-summary-perms-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        Session::new(dir.clone()).create_log(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Session::append_context_summary(
+            &path,
+            &ContextSummary {
+                version: 1,
+                cut: 2,
+                text: "summary".into(),
+                source_hash: "hash".into(),
+                summary_hash: "summary-hash".into(),
+                identity_hash: "identity".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn incomplete_tail_can_be_recovered_before_appending() {

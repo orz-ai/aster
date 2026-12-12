@@ -118,6 +118,11 @@ fn completed_message(response: &Value) -> Result<AssistantMessage, BackendError>
 
 #[async_trait]
 impl ModelProvider for ResponsesProvider {
+    fn context_cache_identity(&self) -> Option<String> {
+        (!self.model.is_empty())
+            .then(|| crate::context_identity(&["responses", &self.endpoint, &self.model]))
+    }
+
     async fn complete(
         &self,
         request: ModelRequest,

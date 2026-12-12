@@ -653,6 +653,18 @@ pub struct ChatgptProvider {
 }
 #[async_trait]
 impl ModelProvider for ChatgptProvider {
+    fn context_cache_identity(&self) -> Option<String> {
+        let bytes = serde_json::to_vec(&("chatgpt", &self.id, &self.model)).ok()?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+        Some(
+            digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+
     async fn complete(
         &self,
         request: ModelRequest,
