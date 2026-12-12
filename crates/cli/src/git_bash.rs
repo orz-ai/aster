@@ -14,10 +14,25 @@ fn needs_bridge(cli: &Cli, program: Option<&str>, msystem: bool, native_console:
 }
 
 #[cfg(windows)]
+fn is_gbk_locale(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    value.contains("gbk") || value.contains("936")
+}
+
+#[cfg(windows)]
+fn gbk_mintty() -> bool {
+    use std::env;
+    let gbk = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|key| env::var(key).is_ok_and(|value| is_gbk_locale(&value)));
+    gbk && env::var("TERM_PROGRAM").is_ok_and(|name| name.eq_ignore_ascii_case("mintty"))
+}
+
+#[cfg(windows)]
 pub fn bridge_if_needed(cli: &Cli) -> std::io::Result<()> {
     use std::{
         env,
-        io::{self, IsTerminal},
+        io::{self, IsTerminal, Write},
         os::windows::io::AsRawHandle,
         process,
     };
@@ -53,19 +68,43 @@ pub fn bridge_if_needed(cli: &Cli) -> std::io::Result<()> {
     }) else {
         return Ok(());
     };
-    let status = process::Command::new(bin.join("winpty.exe"))
+    let exe = env::current_exe()?;
+    let mut command = process::Command::new(bin.join("winpty.exe"));
+    command
         .arg("--")
-        .arg(env::current_exe()?)
+        .arg(exe)
         .args(env::args_os().skip(1))
-        .env(ACTIVE, "1")
-        .status()?;
-    process::exit(status.code().unwrap_or(1))
+        .env(ACTIVE, "1");
+    // The hidden console consumes the UI's own escape sequences, so select
+    // UTF-8 for winpty's UTF-8 output from here. Mintty saves its charset on
+    // entering the alternate screen and restores it on leaving.
+    let wrap = gbk_mintty();
+    let mut out = io::stdout();
+    if wrap {
+        out.write_all(b"\x1b[?1049h\x1b%G")?;
+        out.flush()?;
+    }
+    let status = command.status();
+    if wrap {
+        let _ = out.write_all(b"\x1b[?1049l");
+        let _ = out.flush();
+    }
+    process::exit(status?.code().unwrap_or(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_gbk_locale_names() {
+        assert!(is_gbk_locale("zh_CN.GBK"));
+        assert!(is_gbk_locale("zh_CN.936"));
+        assert!(!is_gbk_locale("zh_CN.UTF-8"));
+        assert!(!is_gbk_locale(""));
+    }
 
     #[test]
     fn bridges_interactive_mintty_pipes_only() {

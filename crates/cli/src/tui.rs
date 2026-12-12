@@ -945,8 +945,6 @@ const ENABLE_SCROLL: crossterm::style::Print<&str> =
 #[cfg(windows)]
 const ENABLE_SCROLL: crossterm::event::EnableMouseCapture = crossterm::event::EnableMouseCapture;
 
-// MSYS converts UTF-8 to the pty's original charset. Do not override
-// Mintty's decoder with ESC % G after that conversion.
 #[derive(Clone, Copy, Default)]
 struct TerminalProfile {
     web_shell: bool,
