@@ -379,7 +379,28 @@ fn open_browser(url: &str) -> Result<()> {
         .context("无法打开浏览器")?;
     Ok(())
 }
-#[cfg(not(windows))]
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_browser_command(url: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/open");
+    // The authorization URL may contain an ID token. Keep it out of the TUI
+    // and error messages even if Launch Services rejects the request.
+    command.arg(url).stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn open_browser(url: &str) -> Result<()> {
+    let status = macos_browser_command(url)
+        .status()
+        .context("无法启动 macOS 浏览器打开工具 /usr/bin/open")?;
+    if !status.success() {
+        bail!("无法打开 ChatGPT 登录页面，请检查 macOS 默认浏览器设置（{status}）");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn open_browser(_: &str) -> Result<()> {
     bail!("当前平台尚不支持打开 ChatGPT 登录浏览器")
 }
@@ -683,6 +704,14 @@ impl ModelProvider for ChatgptProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn macos_passes_the_complete_login_url_as_one_argument() {
+        let url = "https://auth.openai.com/api/accounts/authorize?state=test&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234";
+        let command = macos_browser_command(url);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [url]);
+    }
+
     #[test]
     fn refreshing_account_merges_models_and_keeps_manual_entries() {
         let mut provider = Provider {

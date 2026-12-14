@@ -25,7 +25,7 @@ Aster brings model conversations, workspace tools, and persistent sessions into 
 | | |
 | --- | --- |
 | **[01] Work in context**<br>Streamed responses, Markdown, file tools, and shell commands. | **[02] Stay in control**<br>Tool approvals, configurable file access, and local shell execution. |
-| **[03] Keep the thread**<br>Persistent sessions, context usage estimates, and conversation compaction. | **[04] Bring your model**<br>OpenAI-compatible providers, model discovery, and Windows ChatGPT sign-in. |
+| **[03] Keep the thread**<br>Persistent sessions, context usage estimates, and conversation compaction. | **[04] Bring your model**<br>OpenAI-compatible providers, model discovery, and ChatGPT sign-in on macOS and Windows. |
 
 ```text
   YOUR TASK  -->  ASTER  -->  READ / EDIT / RUN
@@ -64,7 +64,7 @@ Start Aster in an interactive terminal:
 cargo run --locked -p cli --
 ```
 
-Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. Windows users can also choose **Continue with ChatGPT** in `/connect`.
+Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. On macOS and Windows, choose **Continue with ChatGPT** in `/connect` to sign in using your default browser.
 
 <details>
 <summary><strong>Configure with environment variables</strong></summary>
@@ -127,7 +127,7 @@ The footer adapts to terminal width. Counts are compact estimates (`*` marks the
 
 | Command | Purpose |
 | --- | --- |
-| `/connect` | Add or edit a provider, or sign in with ChatGPT on Windows. |
+| `/connect` | Add or edit a provider, or sign in with ChatGPT on macOS and Windows. |
 | `/providers` | List providers; `/providers delete NAME` removes one. |
 | `/models` | Search and select a model; Ctrl+R refreshes its provider and Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
