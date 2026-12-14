@@ -42,6 +42,7 @@ pub enum UiEvent {
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
+    ChatgptLink(String),
     ChatgptLogin(Result<(Config, Option<String>, Option<String>), String>),
     ModelsRefreshed(Result<(Config, String), String>),
     Success(String),
@@ -749,11 +750,13 @@ impl App {
                     Err(error) => self.error(format!("切换模型失败: {error}")),
                 }
             }
+            UiEvent::ChatgptLink(link) => self.notice(link),
             UiEvent::ChatgptLogin(result) => {
                 self.busy = false;
                 self.messages.retain(|message| {
                     !(message.role == Role::Notice
-                        && (message.text == "正在浏览器中登录 ChatGPT，请完成授权。"
+                        && (message.text.starts_with("ChatGPT 临时登录（")
+                            || message.text == "正在浏览器中登录 ChatGPT，请完成授权。"
                             || message.text == "正在浏览器中重新授权 ChatGPT。"))
                 });
                 match result {
@@ -1087,7 +1090,9 @@ pub fn interactive(
                 }
                 Command::ChatgptLogin(account_id) => {
                     let result = runtime
-                        .block_on(crate::chatgpt::login(account_id))
+                        .block_on(crate::chatgpt::login(account_id, |link| {
+                            let _ = event_tx.send(UiEvent::ChatgptLink(link));
+                        }))
                         .and_then(|outcome| {
                             agent.reload_config()?;
                             let model = if let Some(selection) = outcome.selection {

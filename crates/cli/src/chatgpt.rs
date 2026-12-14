@@ -400,7 +400,7 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn open_browser(_: &str) -> Result<()> {
     bail!("当前平台尚不支持打开 ChatGPT 登录浏览器")
 }
@@ -410,7 +410,82 @@ pub struct LoginOutcome {
     pub warning: Option<String>,
 }
 
-pub async fn login(account_id: Option<String>) -> Result<LoginOutcome> {
+#[cfg(target_os = "linux")]
+fn launch_linux_browser(link: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let present = |key| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    if present("SSH_CONNECTION")
+        || present("SSH_TTY")
+        || !(present("DISPLAY") || present("WAYLAND_DISPLAY"))
+    {
+        return false;
+    }
+    for (cmd, args) in [("xdg-open", &[][..]), ("gio", &["open"][..])] {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .arg(link)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return true;
+        }
+    }
+    false
+}
+
+async fn read_target(socket: &mut tokio::net::TcpStream) -> Result<String> {
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut chunk = [0u8; 2048];
+            let n = socket.read(&mut chunk).await?;
+            if n == 0 || buf.len() + n > 16384 {
+                bail!("无效的登录回调");
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let request = std::str::from_utf8(&buf).context("无效的登录回调")?;
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("GET "))
+        .and_then(|s| s.split_whitespace().next())
+        .context("无效的登录回调")?;
+    Ok(target.to_owned())
+}
+
+async fn await_callback(
+    listener: &tokio::net::TcpListener,
+    start: Option<(&str, &str)>,
+) -> Result<(tokio::net::TcpStream, String)> {
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let Ok(target) = read_target(&mut socket).await else {
+            continue;
+        };
+        if target.split('?').next() == Some("/auth/callback") {
+            return Ok((socket, target));
+        }
+        let reply = match start {
+            Some((path, url)) if target == path => format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        };
+        let _ = socket.write_all(reply.as_bytes()).await;
+    }
+}
+
+pub async fn login(account_id: Option<String>, _notify: impl Fn(String)) -> Result<LoginOutcome> {
     let host = host_id()?;
     let previous = if let Some(id) = &account_id {
         let config = Config::load()?;
@@ -463,35 +538,33 @@ pub async fn login(account_id: Option<String>) -> Result<LoginOutcome> {
         url.query_pairs_mut()
             .append_pair("agent_name_hint", "aster");
     }
-    open_browser(url.as_str())?;
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .context("等待浏览器授权超时")??;
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut chunk = [0u8; 2048];
-            let n = socket.read(&mut chunk).await?;
-            if n == 0 || buf.len() + n > 16384 {
-                bail!("无效的登录回调");
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .await??;
-    let request = std::str::from_utf8(&buf).context("无效的登录回调")?;
-    let target = request
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("GET "))
-        .and_then(|s| s.split_whitespace().next())
-        .context("无效的登录回调")?;
+    #[cfg(target_os = "linux")]
+    let path = format!("/login/{}", random()?);
+    #[cfg(target_os = "linux")]
+    let start = {
+        let port = listener.local_addr()?.port();
+        let link = format!("http://127.0.0.1:{port}{path}");
+        let help = if launch_linux_browser(&link) {
+            "若浏览器未打开，请访问".to_owned()
+        } else {
+            format!("远程登录请先在本机转发端口（替换用户和主机）\nssh -N -L {port}:127.0.0.1:{port} 用户@主机\n然后在浏览器打开")
+        };
+        _notify(format!(
+            "ChatGPT 临时登录（3 分钟内有效，请勿分享）\n{help}\n{link}"
+        ));
+        Some((path.as_str(), url.as_str()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let start = {
+        open_browser(url.as_str())?;
+        None
+    };
+    let (mut socket, target) =
+        tokio::time::timeout(Duration::from_secs(180), await_callback(&listener, start))
+            .await
+            .context("等待浏览器授权超时")??;
     let callback = parse_callback(
-        target,
+        &target,
         &state,
         previous.as_ref().map(|p| p.client_id.as_str()),
     );
@@ -704,6 +777,34 @@ impl ModelProvider for ChatgptProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn login_redirect_requires_private_path_and_waits_for_callback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            await_callback(&listener, Some(("/login/test", "https://auth.openai.com/")))
+                .await
+                .unwrap()
+        });
+        for (path, expected) in [
+            ("/favicon.ico", "404 Not Found"),
+            ("/login/test", "Location: https://auth.openai.com/"),
+        ] {
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            conn.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.contains(expected));
+        }
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /auth/callback?code=test HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap().1, "/auth/callback?code=test");
+    }
+
     #[test]
     fn macos_passes_the_complete_login_url_as_one_argument() {
         let url = "https://auth.openai.com/api/accounts/authorize?state=test&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234";
