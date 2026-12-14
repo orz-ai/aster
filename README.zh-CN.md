@@ -25,7 +25,7 @@
 | | |
 | --- | --- |
 | **[01] 面向工作区**<br>流式回复、Markdown、文件工具与命令执行。 | **[02] 操作可控**<br>工具确认、可配置文件权限，以及本地命令执行。 |
-| **[03] 延续上下文**<br>持久化会话、上下文用量估算与对话压缩。 | **[04] 连接你的模型**<br>OpenAI 兼容供应商、模型发现和 Windows ChatGPT 登录。 |
+| **[03] 延续上下文**<br>持久化会话、上下文用量估算与对话压缩。 | **[04] 连接你的模型**<br>OpenAI 兼容供应商、模型发现和 Linux、macOS 和 Windows 上的 ChatGPT 登录。 |
 
 ```text
   YOUR TASK  -->  ASTER  -->  READ / EDIT / RUN
@@ -64,7 +64,9 @@ cargo build --locked -p cli --no-default-features
 cargo run --locked -p cli --
 ```
 
-使用 `/connect` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 搜索和选择模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。`/connect NAME` 可以编辑已有供应商。Windows 用户也可以在 `/connect` 中选择 **Continue with ChatGPT**。
+使用 `/connect` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 搜索和选择模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。`/connect NAME` 可以编辑已有供应商。在 Linux、macOS 和 Windows 上，也可以在 `/connect` 中选择 **Continue with ChatGPT**，通过默认浏览器完成授权。
+
+Linux 桌面使用 `xdg-open` 或 `gio open`。通过 SSH 或无桌面 Linux 登录时，在本机按提示执行端口转发命令，替换用户名和主机名，保持隧道开启，并在三分钟内用本机浏览器打开临时链接。请勿分享该链接。
 
 <details>
 <summary><strong>使用环境变量配置</strong></summary>
@@ -129,7 +131,7 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 | 命令 | 用途 |
 | --- | --- |
-| `/connect` | 添加或编辑供应商，或在 Windows 上登录 ChatGPT。 |
+| `/connect` | 添加或编辑供应商，或在 Linux、macOS 和 Windows 上登录 ChatGPT。 |
 | `/providers` | 列出供应商；`/providers delete NAME` 删除指定供应商。 |
 | `/models` | 搜索和选择模型；Ctrl+R 刷新所选服务商，Shift+D 设置默认模型。 |
 | `/settings` | 查看当前模型和默认模型。 |
