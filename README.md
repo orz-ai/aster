@@ -203,3 +203,7 @@ The workspace is organized into six crates:
 | `cli` | Terminal interface and command-line entry point. |
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
+
+### File review
+
+Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.

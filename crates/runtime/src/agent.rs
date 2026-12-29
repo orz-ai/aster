@@ -41,6 +41,7 @@ pub struct ApprovalRequest {
     pub cwd: PathBuf,
     pub tool: String,
     pub arguments: Value,
+    pub preview: Option<String>,
 }
 
 pub type ApprovalHandler = Arc<
@@ -649,6 +650,7 @@ impl CodingAgent {
                         let check = match &access {
                             Ok(access) => {
                                 tools::check_file_access(access, &self.session.cwd, name, &args)
+                                    .and_then(|_| access.plan(&self.session.cwd, name, &args))
                             }
                             Err(error) => Err(anyhow::anyhow!("{error:#}")),
                         };
@@ -656,8 +658,12 @@ impl CodingAgent {
                             Err(anyhow::anyhow!("file access denied: {error:#}"))
                         } else {
                             let access = access.unwrap().clone();
-                            let needs_approval = matches!(name.as_str(), "write" | "edit" | "bash");
-                            let key = (name.clone(), serde_json::to_string(&args)?);
+                            let change = check.unwrap();
+                            let needs_approval = change.is_some() || name == "bash";
+                            let mut key = (name.clone(), serde_json::to_string(&args)?);
+                            if let Some(plan) = &change {
+                                key.1.push_str(&plan.fingerprint());
+                            }
                             let approved = if !needs_approval
                                 || self.approved_operations.contains(&key)
                             {
@@ -673,6 +679,7 @@ impl CodingAgent {
                                                 cwd: self.session.cwd.clone(),
                                                 tool: name.clone(),
                                                 arguments: args.clone(),
+                                                preview: change.as_ref().map(|plan| plan.preview()),
                                             };
                                             let decision = tokio::select! {
                                                 biased;
@@ -704,14 +711,22 @@ impl CodingAgent {
                             if !approved {
                                 Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
                             } else {
-                                let result = tools::execute_cancellable(
-                                    &access,
-                                    &self.session.cwd,
-                                    name,
-                                    &args,
-                                    cancel,
-                                )
-                                .await;
+                                let result = if let Some(plan) = change {
+                                    if *cancel.borrow() {
+                                        Err(anyhow::anyhow!("cancelled before file change"))
+                                    } else {
+                                        plan.apply()
+                                    }
+                                } else {
+                                    tools::execute_cancellable(
+                                        &access,
+                                        &self.session.cwd,
+                                        name,
+                                        &args,
+                                        cancel,
+                                    )
+                                    .await
+                                };
                                 if *cancel.borrow() {
                                     match result {
                                         Ok(output) => {

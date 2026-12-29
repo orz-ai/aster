@@ -198,6 +198,148 @@ impl FileAccess {
     }
 }
 
+pub(crate) struct Change {
+    root: Root,
+    relative: PathBuf,
+    path: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl Change {
+    pub fn preview(&self) -> String {
+        let old = self.before.as_deref().unwrap_or_default();
+        let new = self.after.as_deref().unwrap_or_default();
+        let kind = match (&self.before, &self.after) {
+            (None, _) => "新增",
+            (_, None) => "删除",
+            _ if old == new => "无变化",
+            _ => "修改",
+        };
+        let patch = similar::TextDiff::from_lines(old, new)
+            .unified_diff()
+            .context_radius(3)
+            .to_string();
+        let mut out = String::new();
+        for ch in format!("{kind} {:?}\n{patch}", self.path).chars() {
+            if ch.is_control() && ch != '\n' {
+                out.extend(ch.escape_default())
+            } else {
+                out.push(ch)
+            }
+        }
+        out
+    }
+
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        if self.before.is_none() {
+            return "absent".into();
+        }
+        format!(
+            "{:x}",
+            Sha256::digest(self.before.as_deref().unwrap_or_default().as_bytes())
+        )
+    }
+
+    pub fn apply(&self) -> Result<String> {
+        let dir = &self.root.dir;
+        let path = &self.relative;
+        let conflict = format!("文件冲突：{} 在预览后发生变化，请重新检查", self.path);
+        if self.before.is_none() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                dir.create_dir_all(parent)?;
+            }
+            let mut file = dir
+                .open_with(path, OpenOptions::new().write(true).create_new(true))
+                .context(conflict)?;
+            file.write_all(self.after.as_ref().unwrap().as_bytes())?;
+        } else {
+            let mut file = dir
+                .open_with(path, OpenOptions::new().read(true).write(true))
+                .context(conflict.clone())?;
+            check_file(&file)?;
+            let mut current = String::new();
+            file.read_to_string(&mut current)
+                .context(conflict.clone())?;
+            if Some(&current) != self.before.as_ref() {
+                bail!("{conflict}")
+            }
+            if let Some(after) = &self.after {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(after.as_bytes())?;
+                file.set_len(after.len() as u64)?;
+            } else {
+                drop(file);
+                dir.remove_file(path)?;
+            }
+        }
+        Ok(format!(
+            "{} {}",
+            if self.after.is_none() {
+                "Deleted"
+            } else {
+                "Wrote"
+            },
+            self.path
+        ))
+    }
+}
+
+impl FileAccess {
+    pub(crate) fn plan(
+        &self,
+        cwd: &Path,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<Option<Change>> {
+        if !matches!(name, "write" | "edit" | "delete") {
+            return Ok(None);
+        }
+        let field = |key: &str| {
+            args[key]
+                .as_str()
+                .with_context(|| format!("missing string argument: {key}"))
+        };
+        let path = field("path")?;
+        let (mut root, mut relative) = self.target(cwd, path, false, true)?;
+        let before = match root.dir.symlink_metadata(&relative) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    bail!("expected a regular file")
+                }
+                (root, relative) = self.target(cwd, path, true, true)?;
+                let mut file = root.dir.open(&relative)?;
+                check_file(&file)?;
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                Some(text)
+            }
+            Err(e) if name == "write" && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let after = match name {
+            "delete" => None,
+            "write" => Some(field("content")?.to_owned()),
+            _ => {
+                let old = field("old_text")?;
+                let text = before.as_ref().unwrap();
+                if old.is_empty() || text.matches(old).count() != 1 {
+                    bail!("old_text must be nonempty and match exactly once")
+                }
+                Some(text.replacen(old, field("new_text")?, 1))
+            }
+        };
+        Ok(Some(Change {
+            root,
+            relative,
+            path: path.into(),
+            before,
+            after,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +368,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[test]
+    fn preview_checks_creation_edit_deletion_and_external_changes() {
+        let f = Fixture::new();
+        let access = FileAccess::new(&f.work, &[], &[]).unwrap();
+        let file = f.work.join("a");
+        let plan = |name, args| access.plan(&f.work, name, &args).unwrap().unwrap();
+        let add = plan(
+            "write",
+            serde_json::json!({"path":"a","content":"one\ntwo\n"}),
+        );
+        assert!(add.preview().contains("+two"));
+        assert!(!file.exists());
+        add.apply().unwrap();
+        assert!(add.apply().is_err());
+        let edit = plan(
+            "edit",
+            serde_json::json!({"path":"a","old_text":"one","new_text":"three"}),
+        );
+        assert!(edit.preview().contains("-one\n+three"));
+        std::fs::write(&file, "external").unwrap();
+        assert!(edit.apply().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
+        let del = plan("delete", serde_json::json!({"path":"a"}));
+        assert!(del.preview().contains("-external"));
+        del.apply().unwrap();
+        assert!(!file.exists());
     }
 
     #[test]

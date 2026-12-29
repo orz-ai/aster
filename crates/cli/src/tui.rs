@@ -58,7 +58,7 @@ struct ApprovalPrompt {
     request: runtime::ApprovalRequest,
     reply: tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
     selected: usize,
-    scroll: u16,
+    scroll: usize,
 }
 
 enum Command {
@@ -1267,11 +1267,11 @@ pub fn interactive(
                             None
                         }
                         KeyCode::PageUp => {
-                            approval.scroll = approval.scroll.saturating_sub(8);
+                            approval.scroll = approval.scroll.saturating_sub(3);
                             None
                         }
                         KeyCode::PageDown => {
-                            approval.scroll = approval.scroll.saturating_add(8);
+                            approval.scroll = approval.scroll.saturating_add(3);
                             None
                         }
                         KeyCode::Enter => Some(
@@ -2225,7 +2225,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             popup,
         );
     }
-    if let Some(approval) = &app.approval {
+    if let Some(approval) = &mut app.approval {
         let popup = centered(90, 20, area);
         clear_popup(frame, popup);
         if popup.width < 44 || popup.height < 10 {
@@ -2251,16 +2251,27 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             ""
         };
         let details = format!(
-            "工具: {}\n工作目录: {}{warning}\n参数:\n{}",
+            "工具: {}\n工作目录: {}{warning}\n审批详情:\n{}",
             approval.request.tool,
             approval.request.cwd.display(),
-            serde_json::to_string_pretty(&approval.request.arguments).unwrap_or_default()
+            approval
+                .request
+                .preview
+                .clone()
+                .unwrap_or_else(|| serde_json::to_string_pretty(&approval.request.arguments)
+                    .unwrap_or_default())
         );
+        let rows = wrapped(&details, parts[0].width as usize);
+        let height = parts[0].height as usize;
+        approval.scroll = approval.scroll.min(rows.len().saturating_sub(height));
+        let page = rows
+            .iter()
+            .skip(approval.scroll)
+            .take(height)
+            .map(|row| Line::from(row.as_str()))
+            .collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(details)
-                .style(Style::default().bg(popup_bg).fg(popup_fg))
-                .wrap(Wrap { trim: false })
-                .scroll((approval.scroll, 0)),
+            Paragraph::new(page).style(Style::default().bg(popup_bg).fg(popup_fg)),
             parts[0],
         );
         let choices = [
@@ -2815,7 +2826,7 @@ mod tests {
         assert!(gbk.content().iter().any(|c| c.symbol() == "好"));
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
-            runtime::ApprovalRequest {
+            runtime::ApprovalRequest { preview:None,
                 cwd: PathBuf::from("/project"),
                 tool: "write".into(),
                 arguments: serde_json::json!({"path": "output.txt", "content": "example 静夜思\n床前明月光，疑是地上霜。"}),
@@ -2872,6 +2883,7 @@ mod tests {
         let (reply, _response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
             runtime::ApprovalRequest {
+                preview: None,
                 cwd: PathBuf::from("/project"),
                 tool: "bash".into(),
                 arguments: serde_json::json!({"command": "ls"}),
