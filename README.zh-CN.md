@@ -165,7 +165,7 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 ### 长对话上下文
 
-状态栏分别显示当前上下文的**估算值**，以及供应商为上一次请求返回的输入和输出 token。供应商返回用量时，Aster 以其为基准估算后续新增消息；没有用量时则只能粗略估算全部内容。这不是模型专用 tokenizer，不能用作计费依据。ChatGPT Responses 及非流式 OpenAI 兼容接口返回用量时会被读取；流式 Chat Completions 对 OpenAI 官方地址主动请求用量。兼容接口若支持 `stream_options.include_usage`，可以设置 `ASTER_REQUEST_USAGE=1`；有些供应商不返回用量或不支持此选项。PowerShell 中可执行 `$env:ASTER_REQUEST_USAGE="1"` 后启动 Aster。
+底部显示当前上下文估算值，`/status` 可查看最近一次有记录的供应商输入和输出 token。Aster 将用量随回复保存，以最近一次输入和输出之和为基准，仅估算后续新增消息。恢复会话时会校验模型、请求历史、系统提示和工具定义。旧日志缺少用量或校验不符时，按当前有效上下文（含压缩摘要）重新估算。估算值不能用于计费。流式 Chat Completions 默认请求用量，接口明确拒绝该参数时自动移除后重试。设置 `ASTER_REQUEST_USAGE=0` 可关闭用量请求。
 
 Aster 优先使用供应商模型元数据中的上下文窗口；`--context-window 128000` 可以显式覆盖。两者都没有时，使用 32,768 token 作为**保守压缩阈值**，状态栏会标明；它不是对模型真实窗口大小的断言。达到所选窗口或保守阈值的 75% 时尝试压缩。若模型真实窗口更小，供应商仍可能在此前拒绝请求。
 

@@ -551,8 +551,10 @@ impl App {
                         "配置或供应商提供的窗口"
                     };
                     let usage = match (input, output) {
-                        (Some(i), Some(o)) => format!("上次供应商用量: 输入 {i} · 输出 {o} token"),
-                        _ => "上次供应商用量: 未返回".into(),
+                        (Some(i), Some(o)) => {
+                            format!("最近一次有记录的供应商用量: 输入 {i} · 输出 {o} token")
+                        }
+                        _ => "无可用的供应商记录，按当前消息和工具估算".into(),
                     };
                     format!(
                         "当前上下文: 约 {used} token{}\n窗口: {window} token（{label}）\n{usage}",
@@ -1092,6 +1094,7 @@ pub fn interactive(
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     agent.set_ui(event_tx.clone());
+    agent.refresh_context();
     let approval_events = event_tx.clone();
     agent.set_approval_handler(Arc::new(move |request| {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -1136,6 +1139,7 @@ pub fn interactive(
                         Some(error) => Err(error.to_owned()),
                         None => Ok(agent.model().to_owned()),
                     }));
+                    agent.refresh_context();
                 }
                 Command::SelectModel(selection) => {
                     let result = agent
@@ -1144,6 +1148,7 @@ pub fn interactive(
                         .map(|_| agent.model().to_owned())
                         .map_err(|e| format!("{e:#}"));
                     let _ = event_tx.send(UiEvent::ModelChanged(result));
+                    agent.refresh_context();
                 }
                 Command::ReloadConfig => {
                     let result = agent
@@ -1154,6 +1159,7 @@ pub fn interactive(
                         })
                         .map_err(|e| format!("{e:#}"));
                     let _ = event_tx.send(UiEvent::ModelChanged(result));
+                    agent.refresh_context();
                 }
                 Command::ChatgptLogin(account_id) => {
                     let result = runtime
@@ -1184,6 +1190,7 @@ pub fn interactive(
                         })
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ModelsRefreshed(result));
+                    agent.refresh_context();
                 }
                 Command::DeleteChatgpt(id) => {
                     let revoked = runtime.block_on(crate::chatgpt::revoke(&id));
@@ -1203,6 +1210,9 @@ pub fn interactive(
                         agent.session().id.to_string(),
                         agent.session_path().map(|p| p.to_owned()),
                     ));
+                    if !matches!(result, Ok(true)) {
+                        agent.refresh_context();
+                    }
                     if event_tx.send(UiEvent::Finished(result)).is_err() {
                         break;
                     }

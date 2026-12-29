@@ -116,8 +116,12 @@ pub(crate) fn usage(value: &Value) -> Option<ModelUsage> {
         .as_u64()?;
     let output = usage
         .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))?
-        .as_u64()?;
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("total_tokens")?.as_u64()?.checked_sub(input))?;
+    if input == 0 {
+        return None;
+    }
     Some(ModelUsage {
         input_tokens: input,
         output_tokens: output,
@@ -140,6 +144,16 @@ mod tests {
         assert_eq!(
             usage(&json!({"usage":{"input_tokens":123,"output_tokens":17}})),
             expected
+        );
+        assert_eq!(
+            usage(
+                &json!({"usage":{"prompt_tokens":123,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":100}}})
+            ),
+            expected
+        );
+        assert_eq!(
+            usage(&json!({"usage":{"prompt_tokens":123,"total_tokens":10}})),
+            None
         );
         assert_eq!(usage(&json!({"choices":[]})), None);
         assert_eq!(usage(&json!({"usage":{"prompt_tokens":123}})), None);

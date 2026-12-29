@@ -37,7 +37,16 @@ pub struct ContextSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub after_message: usize,
+    pub usage: domain::ModelUsage,
+    pub request_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub usage: Option<UsageSnapshot>,
     pub id: Uuid,
     pub cwd: PathBuf,
     pub messages: Vec<Message>,
@@ -58,6 +67,7 @@ impl Session {
             cwd,
             messages: Vec::new(),
             stops: Vec::new(),
+            usage: None,
             undone: Vec::new(),
             context_summary: None,
             model_selection: None,
@@ -83,6 +93,7 @@ impl Session {
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
+                usage: None,
                 undone: Vec::new(),
                 context_summary: None,
                 model_selection: value
@@ -105,6 +116,7 @@ impl Session {
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
             stops: Vec::new(),
+            usage: None,
             undone: Vec::new(),
             context_summary: None,
             model_selection: None,
@@ -133,6 +145,15 @@ impl Session {
                 }
                 draft.clear();
                 session.messages.push(message);
+                if let Ok(snapshot) =
+                    serde_json::from_value::<UsageSnapshot>(record["usage"].clone())
+                {
+                    if snapshot.after_message == session.messages.len()
+                        && matches!(session.messages.last(), Some(Message::Assistant { .. }))
+                    {
+                        session.usage = Some(snapshot);
+                    }
+                }
             }
             if record["type"] == "stop" {
                 session
@@ -205,10 +226,10 @@ impl Session {
             &mut file,
             &json!({"type":"session", "version":2, "id":self.id, "cwd":self.cwd}),
         )?;
-        for message in &self.messages {
+        for (i, message) in self.messages.iter().enumerate() {
             write_record(
                 &mut file,
-                &json!({"type":"typed_message", "message":message}),
+                &json!({"type":"typed_message", "message":message,"usage":self.usage.as_ref().filter(|u|u.after_message==i+1)}),
             )?;
         }
         for start in &self.undone {
@@ -233,13 +254,20 @@ impl Session {
     }
 
     pub fn append(path: &Path, message: &Message) -> Result<()> {
+        Self::append_with_usage(path, message, None)
+    }
+    pub fn append_with_usage(
+        path: &Path,
+        message: &Message,
+        usage: Option<&UsageSnapshot>,
+    ) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(path)
             .with_context(|| format!("append session {}", path.display()))?;
         write_record(
             &mut file,
-            &json!({"type":"typed_message", "message":message}),
+            &json!({"type":"typed_message", "message":message,"usage":usage}),
         )
     }
 
