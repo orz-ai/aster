@@ -1170,12 +1170,22 @@ pub fn interactive(
         app.cursor = app.input.len();
         app.submit(&command_tx)?;
     }
+    let mut approval_visible = false;
     loop {
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
-        screen.terminal.backend_mut().set_overlay(overlay);
+        // Invalidate stale terminal cells at the edges of wide glyphs on dismissal.
+        let dismissed = approval_visible && app.approval.is_none();
+        if dismissed {
+            screen.terminal.clear()?;
+        }
+        approval_visible = app.approval.is_some();
+        screen
+            .terminal
+            .backend_mut()
+            .set_overlay(overlay || dismissed);
         screen
             .terminal
             .draw(|frame| draw_ui(frame, &mut app, profile))?;
@@ -1215,12 +1225,13 @@ pub fn interactive(
                         KeyCode::Char('1') => Some(runtime::ApprovalDecision::AllowOnce),
                         KeyCode::Char('2') => Some(runtime::ApprovalDecision::AllowSession),
                         KeyCode::Char('3') => Some(runtime::ApprovalDecision::Deny),
+                        KeyCode::Char('4') => Some(runtime::ApprovalDecision::TrustSession),
                         KeyCode::Up | KeyCode::Left => {
                             approval.selected = approval.selected.saturating_sub(1);
                             None
                         }
                         KeyCode::Down | KeyCode::Right => {
-                            approval.selected = (approval.selected + 1).min(2);
+                            approval.selected = (approval.selected + 1).min(3);
                             None
                         }
                         KeyCode::PageUp => {
@@ -1236,6 +1247,7 @@ pub fn interactive(
                                 runtime::ApprovalDecision::AllowOnce,
                                 runtime::ApprovalDecision::AllowSession,
                                 runtime::ApprovalDecision::Deny,
+                                runtime::ApprovalDecision::TrustSession,
                             ][approval.selected],
                         ),
                         KeyCode::Esc => {
@@ -1253,7 +1265,11 @@ pub fn interactive(
                             continue;
                         }
                         if let Some(prompt) = app.approval.take() {
-                            let _ = prompt.reply.send(choice);
+                            if prompt.reply.send(choice).is_ok()
+                                && choice == runtime::ApprovalDecision::TrustSession
+                            {
+                                app.notice("已完全信任本会话，命令和文件修改将自动执行。新建或切换会话后恢复询问。".into());
+                            }
                         }
                     }
                     continue;
@@ -2215,7 +2231,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                 .scroll((approval.scroll, 0)),
             parts[0],
         );
-        let choices = ["1 仅允许本次", "2 本会话允许完全相同的操作", "3 拒绝"];
+        let choices = [
+            "1 仅允许本次",
+            "2 本会话允许完全相同的操作",
+            "3 拒绝",
+            "4 完全信任本会话（所有命令和文件修改）",
+        ];
         let mut lines = vec![Line::from(
             "PgUp/PgDn 查看详情 · ↑↓ 选择 · Enter 确认 · Esc 停止",
         )];

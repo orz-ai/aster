@@ -32,6 +32,7 @@ pub enum ApprovalPolicy {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
+    TrustSession,
     Deny,
 }
 
@@ -56,6 +57,7 @@ pub struct CodingAgent {
     on_event: AgentEventHandler,
     approval_policy: ApprovalPolicy,
     approval_handler: Option<ApprovalHandler>,
+    trusted_session: bool,
     approved_operations: HashSet<(String, String)>,
     file_access: Result<FileAccess, String>,
     context_window: Option<usize>,
@@ -85,6 +87,7 @@ impl CodingAgent {
             on_event: Arc::new(|_| {}),
             approval_policy: ApprovalPolicy::Ask,
             approval_handler: None,
+            trusted_session: false,
             approved_operations: HashSet::new(),
             file_access,
             context_window: None,
@@ -97,9 +100,13 @@ impl CodingAgent {
     pub fn set_event_handler(&mut self, on_event: AgentEventHandler) {
         self.on_event = on_event;
     }
+    fn reset_approvals(&mut self) {
+        self.trusted_session = false;
+        self.approved_operations.clear();
+    }
     pub fn set_approval_policy(&mut self, policy: ApprovalPolicy) {
         self.approval_policy = policy;
-        self.approved_operations.clear();
+        self.reset_approvals();
     }
     pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
         self.approval_handler = Some(handler);
@@ -107,7 +114,7 @@ impl CodingAgent {
     pub fn set_file_access(&mut self, access: FileAccess) {
         self.last_usage = None;
         self.file_access = Ok(access);
-        self.approved_operations.clear();
+        self.reset_approvals();
     }
     pub fn set_context_window(&mut self, tokens: Option<usize>) {
         self.context_window = tokens.map(|n| n.max(1024));
@@ -170,7 +177,7 @@ impl CodingAgent {
         self.last_usage = None;
         self.session = Session::new(self.session.cwd.clone());
         self.session_path = None;
-        self.approved_operations.clear();
+        self.reset_approvals();
     }
 
     pub fn session_dir(&self) -> Option<&Path> {
@@ -189,7 +196,7 @@ impl CodingAgent {
         self.session = session;
         self.last_usage = None;
         self.session_path = Some(path.to_owned());
-        self.approved_operations.clear();
+        self.reset_approvals();
         Ok(())
     }
 
@@ -632,6 +639,7 @@ impl CodingAgent {
                                 match self.approval_policy {
                                     ApprovalPolicy::Allow => true,
                                     ApprovalPolicy::Deny => false,
+                                    ApprovalPolicy::Ask if self.trusted_session => true,
                                     ApprovalPolicy::Ask => {
                                         if let Some(handler) = self.approval_handler.clone() {
                                             let request = ApprovalRequest {
@@ -652,6 +660,10 @@ impl CodingAgent {
                                                 ApprovalDecision::AllowOnce => true,
                                                 ApprovalDecision::AllowSession => {
                                                     self.approved_operations.insert(key);
+                                                    true
+                                                }
+                                                ApprovalDecision::TrustSession => {
+                                                    self.trusted_session = true;
                                                     true
                                                 }
                                                 ApprovalDecision::Deny => false,
@@ -967,6 +979,52 @@ mod tests {
         agent.turn("switched session").await.unwrap();
         assert_eq!(prompts.lock().unwrap().len(), 5);
         assert_eq!(prompts.lock().unwrap()[0].cwd, dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_trust_covers_different_operations_until_session_changes() {
+        let dir = std::env::temp_dir().join(format!("aster-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = (0..5)
+            .map(|i| {
+                approval_call(
+                    i,
+                    "write",
+                    serde_json::json!({"path":format!("{i}.txt"),"content":"ok"}),
+                )
+            })
+            .collect();
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(calls),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        agent.set_approval_handler(Arc::new(|request| {
+            let decision = match request.arguments["path"].as_str().unwrap() {
+                "0.txt" | "2.txt" => ApprovalDecision::TrustSession,
+                "4.txt" => ApprovalDecision::Deny,
+                _ => panic!("unexpected repeat prompt"),
+            };
+            Box::pin(async move { decision })
+        }));
+        for i in 0..5 {
+            if i == 2 {
+                agent.clear();
+            }
+            if i == 4 {
+                let path = dir.join("other.jsonl");
+                Session::new(dir.clone()).create_log(&path).unwrap();
+                agent.switch_session(&path).unwrap();
+            }
+            agent.turn("test").await.unwrap();
+            assert_eq!(dir.join(format!("{i}.txt")).exists(), i != 4);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

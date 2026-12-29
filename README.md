@@ -103,7 +103,7 @@ Interactive writes, edits, and shell commands require approval by default. Aster
 <details>
 <summary><strong>Approval policies and file access</strong></summary>
 
-The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, or deny. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
+The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, deny, or press `4` to trust all commands and file changes for this session. Tool selection and file access rules still apply. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
 
 Use `--approval deny` to reject these operations or `--approval allow` to run them without asking. In non-interactive mode, the default `ask` policy denies operations that require approval; use `--approval allow` only when unattended execution is intended. These policies are not a sandbox: approved commands run with the current user's permissions. Limit tools with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
