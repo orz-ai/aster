@@ -1622,7 +1622,7 @@ pub fn interactive(
                     _ => {}
                 }
             }
-            Event::Mouse(mouse) if !app.modal_open() => handle_mouse(&mut app, mouse.kind),
+            Event::Mouse(mouse) => dispatch_mouse(&mut app, mouse),
             _ => {}
         }
     }
@@ -1635,6 +1635,19 @@ fn is_newline_key(key: KeyEvent) -> bool {
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
         || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+}
+
+fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if app.modal_open() {
+        return;
+    }
+    if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) {
+        if mouse.modifiers.is_empty() && app.slash_matches().is_empty() {
+            app.work.click(mouse.column, mouse.row);
+        }
+    } else {
+        handle_mouse(app, mouse.kind);
+    }
 }
 
 fn handle_mouse(app: &mut App, kind: MouseEventKind) {
@@ -1935,6 +1948,9 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     }
     let visible = layout[1].height as usize;
     app.scroll.update(lines.len(), visible, width);
+    if let Some(start) = app.work.anchored_start() {
+        app.scroll.offset = app.scroll.max.saturating_sub(start);
+    }
     if let Some(row) = focus {
         app.scroll.offset = app.scroll.max.saturating_sub(row.saturating_sub(1));
     }
@@ -1985,6 +2001,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(logo).alignment(Alignment::Center), layout[1]);
     } else {
+        app.work.viewport(layout[1], start);
         lines.draw(layout[1], start, frame.buffer_mut());
     }
     let editor = layout[2];
@@ -3256,6 +3273,52 @@ mod tests {
         assert!(screen(&mut app).contains("exit code: 2"));
         key(&mut app, KeyCode::Esc);
         assert_eq!(first, screen(&mut app));
+        use crossterm::event::{MouseButton, MouseEvent};
+        let click = |app: &mut App, column, row| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                dispatch_mouse(
+                    app,
+                    MouseEvent {
+                        column,
+                        row,
+                        kind,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                );
+            }
+        };
+        let locate = |view: &str, part: &str| {
+            view.chars()
+                .collect::<Vec<_>>()
+                .chunks(72)
+                .position(|row| row.iter().collect::<String>().contains(part))
+                .unwrap() as u16
+        };
+        let summary = locate(&first, "Ctrl+O");
+        app.help = true;
+        click(&mut app, 2, summary);
+        app.help = false;
+        click(&mut app, 71, summary);
+        assert_eq!(screen(&mut app), first);
+        click(&mut app, 2, summary);
+        let command = locate(&screen(&mut app), "git status");
+        click(&mut app, 8, command);
+        let detail = screen(&mut app);
+        assert!(detail.contains("exit code: 0"));
+        assert_eq!(locate(&detail, "git status"), command);
+        app.scroll.down(500);
+        let second = locate(&screen(&mut app), "cargo check");
+        click(&mut app, 4, second);
+        assert!(screen(&mut app).contains("exit code: 2"));
+        click(&mut app, 4, second);
+        assert!(!screen(&mut app).contains("exit code: 2"));
+        app.scroll.up(500);
+        let summary = locate(&screen(&mut app), "Ctrl+O");
+        click(&mut app, 6, summary);
+        assert_eq!(screen(&mut app), first);
     }
     #[test]
     fn displays_streamed_text_and_tool_results() {

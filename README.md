@@ -224,4 +224,4 @@ Images display alt text and the destination without downloading files. Math reta
 
 ### Inspect execution
 
-Tool activity starts collapsed, leaving the final reply visible. Press `Ctrl+O` to open the latest group or ↑ in an empty editor to select it. Use ↑ / ↓ to navigate, Enter to toggle details and PgUp / PgDn to scroll. Press `Ctrl+O` again to return to the bottom. Esc still stops an active turn. Expanded details can include sensitive commands and output.
+Tool activity starts collapsed, leaving the final reply visible. Click a summary or command to expand or collapse it. Press `Ctrl+O` to open the latest group or ↑ in an empty editor to select it. Use ↑ / ↓ to navigate, Enter to toggle details and PgUp / PgDn to scroll. Press `Ctrl+O` again to return to the bottom. Esc still stops an active turn. Expanded details can include sensitive commands and output.

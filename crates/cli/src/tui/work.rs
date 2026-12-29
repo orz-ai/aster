@@ -12,6 +12,10 @@ pub(super) struct Work {
     open: HashSet<usize>,
     pub selected: Option<usize>,
     focus: bool,
+    nodes: HashMap<usize, (usize, usize, usize)>,
+    viewport: Rect,
+    start: usize,
+    anchor: Option<usize>,
 }
 
 pub(super) fn call(name: &str, raw: &str) -> Message {
@@ -74,6 +78,37 @@ fn groups(messages: &[Message]) -> Vec<Group> {
 }
 
 impl Work {
+    pub fn viewport(&mut self, area: Rect, start: usize) {
+        self.viewport = area;
+        self.start = start;
+    }
+    pub fn anchored_start(&mut self) -> Option<usize> {
+        self.anchor.take()
+    }
+    fn toggle(&mut self, id: usize) {
+        if !self.open.insert(id) {
+            self.open.remove(&id);
+        }
+    }
+    pub fn click(&mut self, x: u16, y: u16) {
+        if !self.viewport.contains((x, y).into()) {
+            return;
+        }
+        let row = self.start + usize::from(y - self.viewport.y);
+        let Some(&(id, left, right)) = self.nodes.get(&row) else {
+            return;
+        };
+        if !(left..right).contains(&usize::from(x - self.viewport.x)) {
+            return;
+        }
+        self.toggle(id);
+        // Keep mouse interaction independent of editor focus and keyboard navigation.
+        if self.selected.is_some() {
+            self.selected = Some(id);
+        }
+        self.anchor = Some(self.start);
+    }
+
     pub fn begin(&mut self, user: usize) {
         self.selected = None;
         self.running = Some((user, Instant::now()));
@@ -140,9 +175,7 @@ impl Work {
                     self.selected = Some(items[next]);
                 }
                 KeyCode::Enter if key.modifiers.is_empty() => {
-                    if !self.open.insert(id) {
-                        self.open.remove(&id);
-                    }
+                    self.toggle(id);
                 }
                 KeyCode::Right => {
                     self.open.insert(id);
@@ -175,6 +208,7 @@ impl Work {
         lines: &mut crate::transcript::Transcript,
         mut normal: impl FnMut(&mut crate::transcript::Transcript, &Message),
     ) -> Option<usize> {
+        self.nodes.clear();
         let mut target = None;
         let mut groups = groups(messages).into_iter().peekable();
         let mut i = 0;
@@ -223,7 +257,7 @@ impl Work {
                 });
             }
             if self.selected.is_none() && width >= 52 {
-                title.push_str("   Ctrl+O 查看");
+                title.push_str("   点击或 Ctrl+O");
             }
             lines.push(Line::default());
             let mut node = |id: usize,
@@ -250,10 +284,11 @@ impl Work {
                 if selected {
                     style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                 }
-                lines.push(Line::styled(
-                    clip_columns(&format!("{indent}{mark} {}", display_text(text)), width + 2),
-                    style,
-                ));
+                let label =
+                    clip_columns(&format!("{indent}{mark} {}", display_text(text)), width + 2);
+                self.nodes
+                    .insert(lines.len(), (id, indent.len(), label.width()));
+                lines.push(Line::styled(label, style));
             };
             node(g.user, "  ", &title, failed > 0, lines);
             let expanded = self.open.contains(&g.user);
