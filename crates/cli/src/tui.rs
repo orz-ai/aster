@@ -1005,7 +1005,7 @@ struct TerminalProfile {
 }
 
 struct Screen {
-    terminal: Terminal<TerminalBackend<Stdout>>,
+    terminal: Terminal<TerminalBackend<io::BufWriter<Stdout>>>,
     keyboard_enhanced: bool,
 }
 impl Screen {
@@ -1028,7 +1028,9 @@ impl Screen {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        match Terminal::new(TerminalBackend::new(stdout)) {
+        match Terminal::new(TerminalBackend::new(io::BufWriter::with_capacity(
+            65536, stdout,
+        ))) {
             Ok(mut terminal) => {
                 let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
                     .unwrap_or(false)
@@ -1628,6 +1630,25 @@ fn handle_mouse(app: &mut App, kind: MouseEventKind) {
     }
 }
 
+// Normalize only display text. Preserve the original transcript and tool results.
+fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|c| c.is_control() && c != '\n') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('�'),
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
 fn wrapped(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut result = Vec::new();
@@ -1829,10 +1850,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             format!("  {label}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
+        let display = display_text(&message.text);
         if message.role == Role::Assistant {
-            lines.extend(crate::markdown::render(&message.text, width));
+            lines.extend(crate::markdown::render(&display, width));
         } else {
-            for line in wrapped(&message.text, width) {
+            for line in wrapped(&display, width) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
                     match message.role {
@@ -2660,6 +2682,12 @@ mod tests {
             .collect();
         assert!(!screen.contains("secret-api-key"));
         assert!(screen.contains("●●●"));
+    }
+
+    #[test]
+    fn powershell_controls_cannot_move_the_terminal_cursor() {
+        let text = display_text("a\r\n\tb\rprogress\x1b[2J\x08");
+        assert_eq!(text, "a\n    b\nprogress�[2J�");
     }
 
     #[test]
