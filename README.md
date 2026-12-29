@@ -215,3 +215,9 @@ Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 
 ### Activity
 
 Use `/activity` for the latest turn or `/activity all` for the entire conversation, including sessions reopened via `/sessions`. The report pairs calls with results and flags failures, interruptions, denials, unknown outcomes and completed undos. It shows known command names and selected subcommands, hiding arguments, file contents, raw output and paths matching sensitive patterns. Treat the original session logs and chat transcript as sensitive.
+
+### Terminal formatting
+
+Replies support heading levels, emphasis, strikethrough, links, nested quotes, task lists, definition lists, footnotes and tables. GitHub alerts use distinct colors. Fenced `diff` and `patch` blocks highlight additions and deletions. Wrapped list items keep their indentation, and narrow tables switch to labeled fields.
+
+Images display alt text and the destination without downloading files. Math retains its LaTeX source. HTML is shown as text, with inline `<br>` rendered as a line break.

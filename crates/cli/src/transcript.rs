@@ -14,6 +14,7 @@ pub enum Section {
 }
 
 pub struct Grid {
+    pub prefix: Line<'static>,
     pub widths: Vec<u16>,
     // One row per visual line lets the viewport start halfway through a cell.
     pub rows: Vec<Row<'static>>,
@@ -28,10 +29,14 @@ impl Grid {
             .map(|&n| usize::from(n) + 3)
             .sum::<usize>()
             + 1;
-        if width + 2 > usize::from(area.width) {
+        let margin = self.prefix.width();
+        if width + margin > usize::from(area.width) {
             return;
         }
-        area.x += 2;
+        for row in area.rows() {
+            buf.set_line(row.x, row.y, &self.prefix, margin as u16);
+        }
+        area.x += margin as u16;
         area.width = width as u16;
         let bottom = self.rows.len() + 1;
         let style = Style::default().fg(Color::DarkGray);
