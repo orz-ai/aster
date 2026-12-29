@@ -240,7 +240,7 @@ impl CodingAgent {
             self.record_message(Message::ToolResult {
                 result: ToolResult {
                     call_id: id,
-                    output: "Tool execution was interrupted; its result is unknown.".into(),
+                    output: "Tool execution was interrupted; its result is unknown. Do not retry without explicit user confirmation.".into(),
                     is_error: true,
                 },
             })?;
@@ -530,8 +530,20 @@ impl CodingAgent {
             let event_handler = self.on_event.clone();
             let partial = Arc::new(Mutex::new(String::new()));
             let streamed = partial.clone();
+            let log = self
+                .session_path
+                .clone()
+                .filter(|_| self.session_dir.is_some());
+            let failed = Arc::new(Mutex::new(None));
+            let failure = failed.clone();
             let on_output: OutputHandler = Arc::new(move |text| {
                 streamed.lock().unwrap().push_str(&text);
+                if let Some(path) = &log {
+                    let mut error = failure.lock().unwrap();
+                    if error.is_none() {
+                        *error = Session::append_delta(path, &text).err();
+                    }
+                }
                 event_handler(AgentEvent::TextDelta(text));
             });
             let response = tokio::select! {
@@ -552,6 +564,9 @@ impl CodingAgent {
                     on_output,
                 ) => response,
             };
+            if let Some(error) = failed.lock().unwrap().take() {
+                return Err(error.context("save streamed response"));
+            }
             let response = match response {
                 Ok(response) => {
                     overflow_recovered = false;
@@ -578,7 +593,19 @@ impl CodingAgent {
                     overflow_recovered = true;
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let text = partial.lock().unwrap().clone();
+                    if !text.is_empty() {
+                        self.record_message(Message::Assistant {
+                            content: vec![ContentBlock::Text { text }],
+                        })?;
+                    }
+                    self.record_stop(
+                        StopKind::ModelStopped,
+                        "请求失败，已保存收到的内容，回复未完成。",
+                    )?;
+                    return Err(error.into());
+                }
             };
             let text = response.output.text();
             let calls: Vec<_> = response

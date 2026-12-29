@@ -87,7 +87,7 @@ impl Session {
                     .cloned(),
             });
         }
-        let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let complete = valid_end(&data);
         let mut lines = data[..complete]
             .split(|b| *b == b'\n')
             .filter(|line| !line.is_empty());
@@ -104,9 +104,16 @@ impl Session {
             context_summary: None,
             model_selection: None,
         };
+        let mut draft = String::new();
         for line in lines {
             let record: Value = serde_json::from_slice(line)
                 .with_context(|| format!("parse session {}", path.display()))?;
+            if record["type"] == "delta" {
+                draft.push_str(record["text"].as_str().context("invalid stream delta")?);
+            }
+            if record["type"] == "stop" {
+                draft.clear();
+            }
             if record["type"] == "message" {
                 session.messages.push(legacy_message(
                     record
@@ -115,12 +122,12 @@ impl Session {
                 )?);
             }
             if record["type"] == "typed_message" {
-                session.messages.push(serde_json::from_value(
-                    record
-                        .get("message")
-                        .context("session message missing payload")?
-                        .clone(),
-                )?);
+                let message: Message = serde_json::from_value(record["message"].clone())?;
+                if matches!(message, Message::User { .. }) {
+                    session.recover_draft(&mut draft);
+                }
+                draft.clear();
+                session.messages.push(message);
             }
             if record["type"] == "stop" {
                 session
@@ -135,7 +142,36 @@ impl Session {
                 session.model_selection = record.get("selection").cloned();
             }
         }
+        session.recover_draft(&mut draft);
+        if complete < data.len() {
+            session.stops.push(StopRecord {
+                after_message: session.messages.len(),
+                kind: StopKind::ModelStopped,
+                detail: "日志末尾损坏，仅恢复完整记录。".into(),
+            });
+        }
         Ok(session)
+    }
+
+    fn recover_draft(&mut self, draft: &mut String) {
+        if draft.is_empty() {
+            return;
+        }
+        self.messages.push(Message::Assistant {
+            content: vec![ContentBlock::Text {
+                text: std::mem::take(draft),
+            }],
+        });
+        self.stops.push(StopRecord {
+            after_message: self.messages.len(),
+            kind: StopKind::ModelStopped,
+            detail: "已恢复部分回复，生成未完成。".into(),
+        });
+    }
+
+    pub fn append_delta(path: &Path, text: &str) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(&mut file, &json!({"type":"delta","text":text}))
     }
 
     /// Create a new log, including any history imported from a legacy session.
@@ -227,8 +263,9 @@ impl Session {
     /// Discard only an unfinished trailing line after an interrupted write.
     pub fn repair_tail(path: &Path) -> Result<()> {
         let data = std::fs::read(path)?;
-        if !data.ends_with(b"\n") {
-            let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        Self::load(path)?;
+        let complete = valid_end(&data);
+        if complete < data.len() {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(path)?
@@ -315,6 +352,21 @@ fn legacy_message(value: &Value) -> Result<Message> {
     })
 }
 
+// A corrupt final record can be discarded. Never skip a hole inside history.
+fn valid_end(data: &[u8]) -> usize {
+    let mut end = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if end > 0 {
+        let start = data[..end - 1]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        if start > 0 && serde_json::from_slice::<Value>(&data[start..end]).is_err() {
+            end = start;
+        }
+    }
+    end
+}
+
 fn write_record(file: &mut std::fs::File, record: &Value) -> Result<()> {
     let mut data = serde_json::to_vec(record)?;
     data.push(b'\n');
@@ -396,6 +448,35 @@ mod tests {
             0
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crash_during_stream_is_idempotent() {
+        let path = std::env::temp_dir().join(format!("{}.jsonl", Uuid::new_v4()));
+        Session::new(".".into()).create_log(&path).unwrap();
+        Session::append_delta(&path, "部分").unwrap();
+        Session::append_delta(&path, "回复").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{bad}\n")
+            .unwrap();
+        for _ in 0..2 {
+            let recovered = Session::load(&path).unwrap();
+            assert_eq!(recovered.messages.len(), 1);
+            assert!(recovered.stops[0].detail.contains("未完成"));
+            Session::repair_tail(&path).unwrap();
+        }
+        Session::append(
+            &path,
+            &Message::User {
+                text: "next".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(Session::load(&path).unwrap().messages.len(), 2);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

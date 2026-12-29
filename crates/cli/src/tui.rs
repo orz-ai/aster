@@ -921,6 +921,38 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
     {
         messages.push(stop_message(stop));
     }
+    let mut pending = Vec::new();
+    for item in &session.messages {
+        match item {
+            domain::Message::Assistant { content } => {
+                for block in content {
+                    if let domain::ContentBlock::ToolCall { call } = block {
+                        pending.push(&call.id)
+                    }
+                }
+            }
+            domain::Message::ToolResult { result } => pending.retain(|id| **id != result.call_id),
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        messages.push(Message {
+            role: Role::Warning,
+            text: format!("{} 个工具结果未知，可能已生效，未自动重跑。", pending.len()),
+        });
+    } else if matches!(
+        session.messages.last(),
+        Some(domain::Message::User { .. } | domain::Message::ToolResult { .. })
+    ) && !session
+        .stops
+        .iter()
+        .any(|s| s.after_message == session.messages.len())
+    {
+        messages.push(Message {
+            role: Role::Warning,
+            text: "上轮已保存，回复未完成。".into(),
+        });
+    }
     messages
 }
 
@@ -2605,7 +2637,8 @@ mod tests {
             detail: "PID 123".into(),
         });
         let messages = session_messages(&session);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(messages[3].text.contains("未完成"));
         assert_eq!(messages[0].text, "first");
         assert!(messages[1].role == Role::Warning);
         assert!(messages[1].text.contains("PID 123"));
@@ -2667,7 +2700,8 @@ mod tests {
         picker.query = "不存在".into();
         assert!(picker.filtered().is_empty());
         app.receive(UiEvent::Switched(Ok((path, saved))));
-        assert_eq!(app.messages.len(), 3);
+        assert_eq!(app.messages.len(), 4);
+        assert!(app.messages[3].text.contains("未完成"));
         assert!(app.messages[1].text.contains("read"));
         assert!(app.messages[2].text.contains("config contents"));
         std::fs::remove_dir_all(dir).unwrap();
