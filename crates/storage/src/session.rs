@@ -44,6 +44,8 @@ pub struct Session {
     #[serde(default)]
     pub stops: Vec<StopRecord>,
     #[serde(default)]
+    pub undone: Vec<usize>,
+    #[serde(default)]
     pub context_summary: Option<ContextSummary>,
     #[serde(default)]
     pub model_selection: Option<Value>,
@@ -56,6 +58,7 @@ impl Session {
             cwd,
             messages: Vec::new(),
             stops: Vec::new(),
+            undone: Vec::new(),
             context_summary: None,
             model_selection: None,
         }
@@ -80,6 +83,7 @@ impl Session {
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
+                undone: Vec::new(),
                 context_summary: None,
                 model_selection: value
                     .get("model_selection")
@@ -101,6 +105,7 @@ impl Session {
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
             stops: Vec::new(),
+            undone: Vec::new(),
             context_summary: None,
             model_selection: None,
         };
@@ -133,6 +138,11 @@ impl Session {
                 session
                     .stops
                     .push(serde_json::from_value(record["stop"].clone())?);
+            }
+            if record["type"] == "undo" {
+                session
+                    .undone
+                    .push(serde_json::from_value(record["start"].clone())?);
             }
             if record["type"] == "context_summary" {
                 // A malformed derived cache must not make the original conversation unreadable.
@@ -201,6 +211,9 @@ impl Session {
                 &json!({"type":"typed_message", "message":message}),
             )?;
         }
+        for start in &self.undone {
+            write_record(&mut file, &json!({"type":"undo","start":start}))?;
+        }
         for stop in &self.stops {
             write_record(&mut file, &json!({"type":"stop", "stop":stop}))?;
         }
@@ -228,6 +241,11 @@ impl Session {
             &mut file,
             &json!({"type":"typed_message", "message":message}),
         )
+    }
+
+    pub fn append_undo(path: &Path, start: usize) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(&mut file, &json!({"type":"undo","start":start}))
     }
 
     pub fn append_stop(path: &Path, stop: &StopRecord) -> Result<()> {

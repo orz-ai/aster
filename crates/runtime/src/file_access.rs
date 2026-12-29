@@ -349,12 +349,14 @@ impl FileAccess {
 
 #[derive(Default)]
 pub(crate) struct History {
-    turns: Vec<Vec<Change>>,
+    turns: Vec<(usize, Vec<Change>)>,
+    start: usize,
     new_turn: bool,
 }
 
 impl History {
-    pub fn begin(&mut self) {
+    pub fn begin(&mut self, start: usize) {
+        self.start = start;
         self.new_turn = true;
     }
 
@@ -363,17 +365,17 @@ impl History {
             return;
         }
         if self.new_turn || self.turns.is_empty() {
-            self.turns.push(Vec::new());
+            self.turns.push((self.start, Vec::new()));
             self.new_turn = false;
         }
         // Keep the inverse, in execution order. This also handles multiple
         // edits to one file and turns interrupted midway through execution.
         std::mem::swap(&mut change.before, &mut change.after);
-        self.turns.last_mut().unwrap().push(change);
+        self.turns.last_mut().unwrap().1.push(change);
     }
 
-    pub fn undo(&mut self) -> Result<String> {
-        let turn = self
+    pub fn undo(&mut self) -> Result<(usize, String)> {
+        let (start, turn) = self
             .turns
             .last_mut()
             .context("当前会话没有可撤销的文件修改")?;
@@ -414,11 +416,15 @@ impl History {
             done.push(format!("{:?}", change.path));
             turn.pop();
         }
+        let start = *start;
         self.turns.pop();
-        Ok(format!(
-            "已撤销 {} 项文件修改：{}。不包含 Shell 命令的副作用。",
-            done.len(),
-            done.join("、")
+        Ok((
+            start,
+            format!(
+                "已撤销 {} 项文件修改：{}。不包含 Shell 命令的副作用。",
+                done.len(),
+                done.join("、")
+            ),
         ))
     }
 }
@@ -473,11 +479,11 @@ mod tests {
             change.apply().unwrap();
             history.record(change);
         };
-        history.begin();
+        history.begin(0);
         apply(&mut history, "write", "a", "first");
         apply(&mut history, "write", "a", "second");
         apply(&mut history, "write", "b", "new");
-        history.begin();
+        history.begin(0);
         apply(&mut history, "delete", "b", "");
         history.undo().unwrap();
         std::fs::write(&a, "mine").unwrap();

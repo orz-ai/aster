@@ -177,7 +177,16 @@ impl CodingAgent {
         &self.session.cwd
     }
     pub fn undo(&mut self) -> Result<String> {
-        self.history.undo()
+        let (start, summary) = self.history.undo()?;
+        self.session.undone.push(start);
+        if let Some(path) = self
+            .session_path
+            .as_deref()
+            .filter(|_| self.session_dir.is_some())
+        {
+            Session::append_undo(path, start).context("文件已撤销，但保存撤销记录失败")?;
+        }
+        Ok(summary)
     }
 
     pub fn clear(&mut self) {
@@ -222,7 +231,6 @@ impl CodingAgent {
         prompt: &str,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
-        self.history.begin();
         self.prepare_log()?;
         if let (Some(path), Some(selection)) = (&self.session_path, &self.session.model_selection) {
             if self.session_dir.is_some() {
@@ -263,6 +271,7 @@ impl CodingAgent {
                 "Session recovered with an unfinished tool call; its result is unknown.",
             )?;
         }
+        self.history.begin(self.session.messages.len());
         self.record_message(Message::User {
             text: prompt.into(),
         })?;

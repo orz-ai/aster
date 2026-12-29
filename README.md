@@ -211,3 +211,7 @@ Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 
 ### Undo
 
 `/undo` reverts the latest turn with successful file changes, including work completed before an interruption. A content conflict stops preflight. Multi-file undo is non-atomic and reports partial progress on failure. Checkpoints live in memory until session switch or exit. Shell side effects and newly created parent directories are excluded.
+
+### Activity
+
+Use `/activity` for the latest turn or `/activity all` for the entire conversation, including sessions reopened via `/sessions`. The report pairs calls with results and flags failures, interruptions, denials, unknown outcomes and completed undos. It shows known command names and selected subcommands, hiding arguments, file contents, raw output and paths matching sensitive patterns. Treat the original session logs and chat transcript as sensitive.

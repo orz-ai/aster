@@ -63,6 +63,7 @@ struct ApprovalPrompt {
 }
 
 enum Command {
+    Activity(bool),
     Undo,
     Run(String, tokio::sync::watch::Receiver<bool>),
     New,
@@ -161,6 +162,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/activity", "查看本轮操作，追加 all 查看全部"),
     ("/undo", "撤销最近一轮文件修改，不含 Shell"),
     ("/clear", "新建会话"),
     ("/help", "帮助"),
@@ -510,6 +512,9 @@ impl App {
         self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
+        } else if matches!(prompt.as_str(), "/activity" | "/activity all") {
+            sender.send(Command::Activity(prompt.ends_with(" all")))?;
+            self.busy = true;
         } else if prompt == "/undo" {
             sender.send(Command::Undo)?;
             self.busy = true;
@@ -1097,6 +1102,12 @@ pub fn interactive(
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
+                Command::Activity(all) => {
+                    let _ = event_tx.send(UiEvent::LocalResult(Ok(crate::activity::report(
+                        agent.session(),
+                        all,
+                    ))));
+                }
                 Command::Undo => {
                     let _ = event_tx.send(UiEvent::LocalResult(
                         agent.undo().map_err(|e| format!("{e:#}")),

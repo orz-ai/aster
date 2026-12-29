@@ -1,3 +1,4 @@
+mod activity;
 mod agent;
 mod chatgpt;
 #[cfg(windows)]
