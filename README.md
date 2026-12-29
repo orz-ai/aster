@@ -221,3 +221,7 @@ Use `/activity` for the latest turn or `/activity all` for the entire conversati
 Replies support heading levels, emphasis, strikethrough, links, nested quotes, task lists, definition lists, footnotes and tables. GitHub alerts use distinct colors. Fenced `diff` and `patch` blocks highlight additions and deletions. Wrapped list items keep their indentation, and narrow tables switch to labeled fields.
 
 Images display alt text and the destination without downloading files. Math retains its LaTeX source. HTML is shown as text, with inline `<br>` rendered as a line break.
+
+### Inspect execution
+
+Tool activity starts collapsed, leaving the final reply visible. Press `Ctrl+O` to open the latest group or ↑ in an empty editor to select it. Use ↑ / ↓ to navigate, Enter to toggle details and PgUp / PgDn to scroll. Press `Ctrl+O` again to return to the bottom. Esc still stops an active turn. Expanded details can include sensitive commands and output.
