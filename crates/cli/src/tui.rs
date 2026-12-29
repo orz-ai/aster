@@ -1829,7 +1829,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         );
     }
     let width = layout[1].width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines = crate::transcript::Transcript::default();
     for message in &app.messages {
         let (label, color) = match message.role {
             Role::User => ("●  你", accent),
@@ -1852,7 +1852,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         )));
         let display = display_text(&message.text);
         if message.role == Role::Assistant {
-            lines.extend(crate::markdown::render(&display, width));
+            lines.extend(crate::markdown::sections(&display, width));
         } else {
             for line in wrapped(&display, width) {
                 lines.push(Line::from(Span::styled(
@@ -1929,16 +1929,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(logo).alignment(Alignment::Center), layout[1]);
     } else {
-        frame.render_widget(
-            Paragraph::new(
-                lines
-                    .into_iter()
-                    .skip(start)
-                    .take(visible)
-                    .collect::<Vec<_>>(),
-            ),
-            layout[1],
-        );
+        lines.draw(layout[1], start, frame.buffer_mut());
     }
     let editor = layout[2];
     let title = if app.busy {
