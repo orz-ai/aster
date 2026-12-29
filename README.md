@@ -103,7 +103,7 @@ Interactive writes, edits, and shell commands require approval by default. Aster
 <details>
 <summary><strong>Approval policies and file access</strong></summary>
 
-The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, or deny. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
+The agent's tools operate with the current user's permissions. By default, the interactive interface asks before `write`, `edit`, or `bash`: allow once, allow the same tool and arguments for the current session, deny, or press `4` to trust all commands and file changes for this session. Tool selection and file access rules still apply. Session approvals are cleared when switching or starting a session. Read operations do not require approval. The dialog shows the working directory and arguments; use PageUp/PageDown to inspect long requests. Esc stops the turn.
 
 Use `--approval deny` to reject these operations or `--approval allow` to run them without asking. In non-interactive mode, the default `ask` policy denies operations that require approval; use `--approval allow` only when unattended execution is intended. These policies are not a sandbox: approved commands run with the current user's permissions. Limit tools with `--tools read,bash` or disable them with `--no-tools`. Include a UTF-8 file in a prompt with `@path`.
 
@@ -203,3 +203,15 @@ The workspace is organized into six crates:
 | `cli` | Terminal interface and command-line entry point. |
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
+
+### File review
+
+Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.
+
+### Undo
+
+`/undo` reverts the latest turn with successful file changes, including work completed before an interruption. A content conflict stops preflight. Multi-file undo is non-atomic and reports partial progress on failure. Checkpoints live in memory until session switch or exit. Shell side effects and newly created parent directories are excluded.
+
+### Activity
+
+Use `/activity` for the latest turn or `/activity all` for the entire conversation, including sessions reopened via `/sessions`. The report pairs calls with results and flags failures, interruptions, denials, unknown outcomes and completed undos. It shows known command names and selected subcommands, hiding arguments, file contents, raw output and paths matching sensitive patterns. Treat the original session logs and chat transcript as sensitive.

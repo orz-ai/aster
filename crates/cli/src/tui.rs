@@ -39,6 +39,7 @@ pub enum UiEvent {
         output: String,
     },
     Finished(Result<bool, String>),
+    LocalResult(Result<String, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
@@ -58,10 +59,12 @@ struct ApprovalPrompt {
     request: runtime::ApprovalRequest,
     reply: tokio::sync::oneshot::Sender<runtime::ApprovalDecision>,
     selected: usize,
-    scroll: u16,
+    scroll: usize,
 }
 
 enum Command {
+    Activity(bool),
+    Undo,
     Run(String, tokio::sync::watch::Receiver<bool>),
     New,
     Switch(PathBuf),
@@ -159,6 +162,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/activity", "查看本轮操作，追加 all 查看全部"),
+    ("/undo", "撤销最近一轮文件修改，不含 Shell"),
     ("/clear", "新建会话"),
     ("/help", "帮助"),
     ("/exit", "退出"),
@@ -507,6 +512,12 @@ impl App {
         self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
+        } else if matches!(prompt.as_str(), "/activity" | "/activity all") {
+            sender.send(Command::Activity(prompt.ends_with(" all")))?;
+            self.busy = true;
+        } else if prompt == "/undo" {
+            sender.send(Command::Undo)?;
+            self.busy = true;
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.messages.clear();
@@ -721,6 +732,13 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::LocalResult(result) => {
+                self.busy = false;
+                match result {
+                    Ok(text) => self.status(text),
+                    Err(error) => self.error(error),
+                }
+            }
             UiEvent::Switched(result) => {
                 self.busy = false;
                 match result {
@@ -921,6 +939,38 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
     {
         messages.push(stop_message(stop));
     }
+    let mut pending = Vec::new();
+    for item in &session.messages {
+        match item {
+            domain::Message::Assistant { content } => {
+                for block in content {
+                    if let domain::ContentBlock::ToolCall { call } = block {
+                        pending.push(&call.id)
+                    }
+                }
+            }
+            domain::Message::ToolResult { result } => pending.retain(|id| **id != result.call_id),
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        messages.push(Message {
+            role: Role::Warning,
+            text: format!("{} 个工具结果未知，可能已生效，未自动重跑。", pending.len()),
+        });
+    } else if matches!(
+        session.messages.last(),
+        Some(domain::Message::User { .. } | domain::Message::ToolResult { .. })
+    ) && !session
+        .stops
+        .iter()
+        .any(|s| s.after_message == session.messages.len())
+    {
+        messages.push(Message {
+            role: Role::Warning,
+            text: "上轮已保存，回复未完成。".into(),
+        });
+    }
     messages
 }
 
@@ -1052,6 +1102,17 @@ pub fn interactive(
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
+                Command::Activity(all) => {
+                    let _ = event_tx.send(UiEvent::LocalResult(Ok(crate::activity::report(
+                        agent.session(),
+                        all,
+                    ))));
+                }
+                Command::Undo => {
+                    let _ = event_tx.send(UiEvent::LocalResult(
+                        agent.undo().map_err(|e| format!("{e:#}")),
+                    ));
+                }
                 Command::New => {
                     agent.clear();
                     let _ =
@@ -1170,12 +1231,22 @@ pub fn interactive(
         app.cursor = app.input.len();
         app.submit(&command_tx)?;
     }
+    let mut approval_visible = false;
     loop {
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
-        screen.terminal.backend_mut().set_overlay(overlay);
+        // Invalidate stale terminal cells at the edges of wide glyphs on dismissal.
+        let dismissed = approval_visible && app.approval.is_none();
+        if dismissed {
+            screen.terminal.clear()?;
+        }
+        approval_visible = app.approval.is_some();
+        screen
+            .terminal
+            .backend_mut()
+            .set_overlay(overlay || dismissed);
         screen
             .terminal
             .draw(|frame| draw_ui(frame, &mut app, profile))?;
@@ -1215,20 +1286,21 @@ pub fn interactive(
                         KeyCode::Char('1') => Some(runtime::ApprovalDecision::AllowOnce),
                         KeyCode::Char('2') => Some(runtime::ApprovalDecision::AllowSession),
                         KeyCode::Char('3') => Some(runtime::ApprovalDecision::Deny),
+                        KeyCode::Char('4') => Some(runtime::ApprovalDecision::TrustSession),
                         KeyCode::Up | KeyCode::Left => {
                             approval.selected = approval.selected.saturating_sub(1);
                             None
                         }
                         KeyCode::Down | KeyCode::Right => {
-                            approval.selected = (approval.selected + 1).min(2);
+                            approval.selected = (approval.selected + 1).min(3);
                             None
                         }
                         KeyCode::PageUp => {
-                            approval.scroll = approval.scroll.saturating_sub(8);
+                            approval.scroll = approval.scroll.saturating_sub(3);
                             None
                         }
                         KeyCode::PageDown => {
-                            approval.scroll = approval.scroll.saturating_add(8);
+                            approval.scroll = approval.scroll.saturating_add(3);
                             None
                         }
                         KeyCode::Enter => Some(
@@ -1236,6 +1308,7 @@ pub fn interactive(
                                 runtime::ApprovalDecision::AllowOnce,
                                 runtime::ApprovalDecision::AllowSession,
                                 runtime::ApprovalDecision::Deny,
+                                runtime::ApprovalDecision::TrustSession,
                             ][approval.selected],
                         ),
                         KeyCode::Esc => {
@@ -1253,7 +1326,11 @@ pub fn interactive(
                             continue;
                         }
                         if let Some(prompt) = app.approval.take() {
-                            let _ = prompt.reply.send(choice);
+                            if prompt.reply.send(choice).is_ok()
+                                && choice == runtime::ApprovalDecision::TrustSession
+                            {
+                                app.notice("已完全信任本会话，命令和文件修改将自动执行。新建或切换会话后恢复询问。".into());
+                            }
                         }
                     }
                     continue;
@@ -2177,7 +2254,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             popup,
         );
     }
-    if let Some(approval) = &app.approval {
+    if let Some(approval) = &mut app.approval {
         let popup = centered(90, 20, area);
         clear_popup(frame, popup);
         if popup.width < 44 || popup.height < 10 {
@@ -2203,19 +2280,35 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             ""
         };
         let details = format!(
-            "工具: {}\n工作目录: {}{warning}\n参数:\n{}",
+            "工具: {}\n工作目录: {}{warning}\n审批详情:\n{}",
             approval.request.tool,
             approval.request.cwd.display(),
-            serde_json::to_string_pretty(&approval.request.arguments).unwrap_or_default()
+            approval
+                .request
+                .preview
+                .clone()
+                .unwrap_or_else(|| serde_json::to_string_pretty(&approval.request.arguments)
+                    .unwrap_or_default())
         );
+        let rows = wrapped(&details, parts[0].width as usize);
+        let height = parts[0].height as usize;
+        approval.scroll = approval.scroll.min(rows.len().saturating_sub(height));
+        let page = rows
+            .iter()
+            .skip(approval.scroll)
+            .take(height)
+            .map(|row| Line::from(row.as_str()))
+            .collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(details)
-                .style(Style::default().bg(popup_bg).fg(popup_fg))
-                .wrap(Wrap { trim: false })
-                .scroll((approval.scroll, 0)),
+            Paragraph::new(page).style(Style::default().bg(popup_bg).fg(popup_fg)),
             parts[0],
         );
-        let choices = ["1 仅允许本次", "2 本会话允许完全相同的操作", "3 拒绝"];
+        let choices = [
+            "1 仅允许本次",
+            "2 本会话允许完全相同的操作",
+            "3 拒绝",
+            "4 完全信任本会话（所有命令和文件修改）",
+        ];
         let mut lines = vec![Line::from(
             "PgUp/PgDn 查看详情 · ↑↓ 选择 · Enter 确认 · Esc 停止",
         )];
@@ -2584,7 +2677,8 @@ mod tests {
             detail: "PID 123".into(),
         });
         let messages = session_messages(&session);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
+        assert!(messages[3].text.contains("未完成"));
         assert_eq!(messages[0].text, "first");
         assert!(messages[1].role == Role::Warning);
         assert!(messages[1].text.contains("PID 123"));
@@ -2646,7 +2740,8 @@ mod tests {
         picker.query = "不存在".into();
         assert!(picker.filtered().is_empty());
         app.receive(UiEvent::Switched(Ok((path, saved))));
-        assert_eq!(app.messages.len(), 3);
+        assert_eq!(app.messages.len(), 4);
+        assert!(app.messages[3].text.contains("未完成"));
         assert!(app.messages[1].text.contains("read"));
         assert!(app.messages[2].text.contains("config contents"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2760,7 +2855,7 @@ mod tests {
         assert!(gbk.content().iter().any(|c| c.symbol() == "好"));
         let (reply, mut response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
-            runtime::ApprovalRequest {
+            runtime::ApprovalRequest { preview:None,
                 cwd: PathBuf::from("/project"),
                 tool: "write".into(),
                 arguments: serde_json::json!({"path": "output.txt", "content": "example 静夜思\n床前明月光，疑是地上霜。"}),
@@ -2817,6 +2912,7 @@ mod tests {
         let (reply, _response) = tokio::sync::oneshot::channel();
         app.receive(UiEvent::Approval(
             runtime::ApprovalRequest {
+                preview: None,
                 cwd: PathBuf::from("/project"),
                 tool: "bash".into(),
                 arguments: serde_json::json!({"command": "ls"}),

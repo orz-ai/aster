@@ -32,6 +32,7 @@ pub enum ApprovalPolicy {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
+    TrustSession,
     Deny,
 }
 
@@ -40,6 +41,7 @@ pub struct ApprovalRequest {
     pub cwd: PathBuf,
     pub tool: String,
     pub arguments: Value,
+    pub preview: Option<String>,
 }
 
 pub type ApprovalHandler = Arc<
@@ -56,6 +58,8 @@ pub struct CodingAgent {
     on_event: AgentEventHandler,
     approval_policy: ApprovalPolicy,
     approval_handler: Option<ApprovalHandler>,
+    history: crate::file_access::History,
+    trusted_session: bool,
     approved_operations: HashSet<(String, String)>,
     file_access: Result<FileAccess, String>,
     context_window: Option<usize>,
@@ -85,6 +89,8 @@ impl CodingAgent {
             on_event: Arc::new(|_| {}),
             approval_policy: ApprovalPolicy::Ask,
             approval_handler: None,
+            history: Default::default(),
+            trusted_session: false,
             approved_operations: HashSet::new(),
             file_access,
             context_window: None,
@@ -97,9 +103,14 @@ impl CodingAgent {
     pub fn set_event_handler(&mut self, on_event: AgentEventHandler) {
         self.on_event = on_event;
     }
+    fn reset_approvals(&mut self) {
+        self.trusted_session = false;
+        self.approved_operations.clear();
+    }
     pub fn set_approval_policy(&mut self, policy: ApprovalPolicy) {
         self.approval_policy = policy;
-        self.approved_operations.clear();
+        self.history = Default::default();
+        self.reset_approvals();
     }
     pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
         self.approval_handler = Some(handler);
@@ -107,7 +118,8 @@ impl CodingAgent {
     pub fn set_file_access(&mut self, access: FileAccess) {
         self.last_usage = None;
         self.file_access = Ok(access);
-        self.approved_operations.clear();
+        self.history = Default::default();
+        self.reset_approvals();
     }
     pub fn set_context_window(&mut self, tokens: Option<usize>) {
         self.context_window = tokens.map(|n| n.max(1024));
@@ -164,13 +176,27 @@ impl CodingAgent {
     pub fn cwd(&self) -> &Path {
         &self.session.cwd
     }
+    pub fn undo(&mut self) -> Result<String> {
+        let (start, summary) = self.history.undo()?;
+        self.session.undone.push(start);
+        if let Some(path) = self
+            .session_path
+            .as_deref()
+            .filter(|_| self.session_dir.is_some())
+        {
+            Session::append_undo(path, start).context("文件已撤销，但保存撤销记录失败")?;
+        }
+        Ok(summary)
+    }
+
     pub fn clear(&mut self) {
         self.context_summary = None;
         self.summary_model = None;
         self.last_usage = None;
         self.session = Session::new(self.session.cwd.clone());
         self.session_path = None;
-        self.approved_operations.clear();
+        self.history = Default::default();
+        self.reset_approvals();
     }
 
     pub fn session_dir(&self) -> Option<&Path> {
@@ -189,7 +215,8 @@ impl CodingAgent {
         self.session = session;
         self.last_usage = None;
         self.session_path = Some(path.to_owned());
-        self.approved_operations.clear();
+        self.history = Default::default();
+        self.reset_approvals();
         Ok(())
     }
 
@@ -233,7 +260,7 @@ impl CodingAgent {
             self.record_message(Message::ToolResult {
                 result: ToolResult {
                     call_id: id,
-                    output: "Tool execution was interrupted; its result is unknown.".into(),
+                    output: "Tool execution was interrupted; its result is unknown. Do not retry without explicit user confirmation.".into(),
                     is_error: true,
                 },
             })?;
@@ -244,6 +271,7 @@ impl CodingAgent {
                 "Session recovered with an unfinished tool call; its result is unknown.",
             )?;
         }
+        self.history.begin(self.session.messages.len());
         self.record_message(Message::User {
             text: prompt.into(),
         })?;
@@ -523,8 +551,20 @@ impl CodingAgent {
             let event_handler = self.on_event.clone();
             let partial = Arc::new(Mutex::new(String::new()));
             let streamed = partial.clone();
+            let log = self
+                .session_path
+                .clone()
+                .filter(|_| self.session_dir.is_some());
+            let failed = Arc::new(Mutex::new(None));
+            let failure = failed.clone();
             let on_output: OutputHandler = Arc::new(move |text| {
                 streamed.lock().unwrap().push_str(&text);
+                if let Some(path) = &log {
+                    let mut error = failure.lock().unwrap();
+                    if error.is_none() {
+                        *error = Session::append_delta(path, &text).err();
+                    }
+                }
                 event_handler(AgentEvent::TextDelta(text));
             });
             let response = tokio::select! {
@@ -545,6 +585,9 @@ impl CodingAgent {
                     on_output,
                 ) => response,
             };
+            if let Some(error) = failed.lock().unwrap().take() {
+                return Err(error.context("save streamed response"));
+            }
             let response = match response {
                 Ok(response) => {
                     overflow_recovered = false;
@@ -571,7 +614,19 @@ impl CodingAgent {
                     overflow_recovered = true;
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let text = partial.lock().unwrap().clone();
+                    if !text.is_empty() {
+                        self.record_message(Message::Assistant {
+                            content: vec![ContentBlock::Text { text }],
+                        })?;
+                    }
+                    self.record_stop(
+                        StopKind::ModelStopped,
+                        "请求失败，已保存收到的内容，回复未完成。",
+                    )?;
+                    return Err(error.into());
+                }
             };
             let text = response.output.text();
             let calls: Vec<_> = response
@@ -615,6 +670,7 @@ impl CodingAgent {
                         let check = match &access {
                             Ok(access) => {
                                 tools::check_file_access(access, &self.session.cwd, name, &args)
+                                    .and_then(|_| access.plan(&self.session.cwd, name, &args))
                             }
                             Err(error) => Err(anyhow::anyhow!("{error:#}")),
                         };
@@ -622,8 +678,12 @@ impl CodingAgent {
                             Err(anyhow::anyhow!("file access denied: {error:#}"))
                         } else {
                             let access = access.unwrap().clone();
-                            let needs_approval = matches!(name.as_str(), "write" | "edit" | "bash");
-                            let key = (name.clone(), serde_json::to_string(&args)?);
+                            let change = check.unwrap();
+                            let needs_approval = change.is_some() || name == "bash";
+                            let mut key = (name.clone(), serde_json::to_string(&args)?);
+                            if let Some(plan) = &change {
+                                key.1.push_str(&plan.fingerprint());
+                            }
                             let approved = if !needs_approval
                                 || self.approved_operations.contains(&key)
                             {
@@ -632,12 +692,14 @@ impl CodingAgent {
                                 match self.approval_policy {
                                     ApprovalPolicy::Allow => true,
                                     ApprovalPolicy::Deny => false,
+                                    ApprovalPolicy::Ask if self.trusted_session => true,
                                     ApprovalPolicy::Ask => {
                                         if let Some(handler) = self.approval_handler.clone() {
                                             let request = ApprovalRequest {
                                                 cwd: self.session.cwd.clone(),
                                                 tool: name.clone(),
                                                 arguments: args.clone(),
+                                                preview: change.as_ref().map(|plan| plan.preview()),
                                             };
                                             let decision = tokio::select! {
                                                 biased;
@@ -654,6 +716,10 @@ impl CodingAgent {
                                                     self.approved_operations.insert(key);
                                                     true
                                                 }
+                                                ApprovalDecision::TrustSession => {
+                                                    self.trusted_session = true;
+                                                    true
+                                                }
                                                 ApprovalDecision::Deny => false,
                                             }
                                         } else {
@@ -665,14 +731,26 @@ impl CodingAgent {
                             if !approved {
                                 Err(anyhow::anyhow!("Tool execution denied by approval policy; no action was performed."))
                             } else {
-                                let result = tools::execute_cancellable(
-                                    &access,
-                                    &self.session.cwd,
-                                    name,
-                                    &args,
-                                    cancel,
-                                )
-                                .await;
+                                let result = if let Some(plan) = change {
+                                    if *cancel.borrow() {
+                                        Err(anyhow::anyhow!("cancelled before file change"))
+                                    } else {
+                                        let result = plan.apply();
+                                        if result.is_ok() {
+                                            self.history.record(plan);
+                                        }
+                                        result
+                                    }
+                                } else {
+                                    tools::execute_cancellable(
+                                        &access,
+                                        &self.session.cwd,
+                                        name,
+                                        &args,
+                                        cancel,
+                                    )
+                                    .await
+                                };
                                 if *cancel.borrow() {
                                     match result {
                                         Ok(output) => {
@@ -967,6 +1045,52 @@ mod tests {
         agent.turn("switched session").await.unwrap();
         assert_eq!(prompts.lock().unwrap().len(), 5);
         assert_eq!(prompts.lock().unwrap()[0].cwd, dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_trust_covers_different_operations_until_session_changes() {
+        let dir = std::env::temp_dir().join(format!("aster-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = (0..5)
+            .map(|i| {
+                approval_call(
+                    i,
+                    "write",
+                    serde_json::json!({"path":format!("{i}.txt"),"content":"ok"}),
+                )
+            })
+            .collect();
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(calls),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        agent.set_approval_handler(Arc::new(|request| {
+            let decision = match request.arguments["path"].as_str().unwrap() {
+                "0.txt" | "2.txt" => ApprovalDecision::TrustSession,
+                "4.txt" => ApprovalDecision::Deny,
+                _ => panic!("unexpected repeat prompt"),
+            };
+            Box::pin(async move { decision })
+        }));
+        for i in 0..5 {
+            if i == 2 {
+                agent.clear();
+            }
+            if i == 4 {
+                let path = dir.join("other.jsonl");
+                Session::new(dir.clone()).create_log(&path).unwrap();
+                agent.switch_session(&path).unwrap();
+            }
+            agent.turn("test").await.unwrap();
+            assert_eq!(dir.join(format!("{i}.txt")).exists(), i != 4);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

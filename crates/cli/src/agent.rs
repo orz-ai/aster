@@ -96,6 +96,9 @@ impl Agent {
         }
         self.inner.turn_cancellable(prompt, cancel).await
     }
+    pub fn undo(&mut self) -> Result<String> {
+        self.inner.undo()
+    }
     pub fn clear(&mut self) {
         self.inner.clear();
         self.inner.session.model_selection = self
