@@ -3252,7 +3252,7 @@ mod tests {
             ))
         };
         let first = screen(&mut app);
-        assert!(first.contains("final answer") && first.contains("Ctrl+O"));
+        assert!(first.contains("final answer") && !first.contains("点击或 Ctrl+O"));
         assert!(!first.contains("intermediate") && !first.contains("git status"));
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Enter);
@@ -3297,7 +3297,7 @@ mod tests {
                 .position(|row| row.iter().collect::<String>().contains(part))
                 .unwrap() as u16
         };
-        let summary = locate(&first, "Ctrl+O");
+        let summary = locate(&first, "▸");
         app.help = true;
         click(&mut app, 2, summary);
         app.help = false;
@@ -3316,7 +3316,7 @@ mod tests {
         click(&mut app, 4, second);
         assert!(!screen(&mut app).contains("exit code: 2"));
         app.scroll.up(500);
-        let summary = locate(&screen(&mut app), "Ctrl+O");
+        let summary = locate(&screen(&mut app), "▾");
         click(&mut app, 6, summary);
         assert_eq!(screen(&mut app), first);
     }

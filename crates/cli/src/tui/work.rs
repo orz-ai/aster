@@ -256,9 +256,6 @@ impl Work {
                     " · 文件处理中"
                 });
             }
-            if self.selected.is_none() && width >= 52 {
-                title.push_str("   点击或 Ctrl+O");
-            }
             lines.push(Line::default());
             let mut node = |id: usize,
                             indent: &str,
