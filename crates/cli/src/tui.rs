@@ -39,6 +39,7 @@ pub enum UiEvent {
         output: String,
     },
     Finished(Result<bool, String>),
+    LocalResult(Result<String, String>),
     Switched(Result<(PathBuf, storage::session::Session), String>),
     SessionInfo(String, Option<PathBuf>),
     ModelChanged(Result<String, String>),
@@ -62,6 +63,7 @@ struct ApprovalPrompt {
 }
 
 enum Command {
+    Undo,
     Run(String, tokio::sync::watch::Receiver<bool>),
     New,
     Switch(PathBuf),
@@ -159,6 +161,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/undo", "撤销最近一轮文件修改，不含 Shell"),
     ("/clear", "新建会话"),
     ("/help", "帮助"),
     ("/exit", "退出"),
@@ -507,6 +510,9 @@ impl App {
         self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
+        } else if prompt == "/undo" {
+            sender.send(Command::Undo)?;
+            self.busy = true;
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.messages.clear();
@@ -721,6 +727,13 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::LocalResult(result) => {
+                self.busy = false;
+                match result {
+                    Ok(text) => self.status(text),
+                    Err(error) => self.error(error),
+                }
+            }
             UiEvent::Switched(result) => {
                 self.busy = false;
                 match result {
@@ -1084,6 +1097,11 @@ pub fn interactive(
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             match command {
+                Command::Undo => {
+                    let _ = event_tx.send(UiEvent::LocalResult(
+                        agent.undo().map_err(|e| format!("{e:#}")),
+                    ));
+                }
                 Command::New => {
                     agent.clear();
                     let _ =

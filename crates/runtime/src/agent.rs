@@ -58,6 +58,7 @@ pub struct CodingAgent {
     on_event: AgentEventHandler,
     approval_policy: ApprovalPolicy,
     approval_handler: Option<ApprovalHandler>,
+    history: crate::file_access::History,
     trusted_session: bool,
     approved_operations: HashSet<(String, String)>,
     file_access: Result<FileAccess, String>,
@@ -88,6 +89,7 @@ impl CodingAgent {
             on_event: Arc::new(|_| {}),
             approval_policy: ApprovalPolicy::Ask,
             approval_handler: None,
+            history: Default::default(),
             trusted_session: false,
             approved_operations: HashSet::new(),
             file_access,
@@ -107,6 +109,7 @@ impl CodingAgent {
     }
     pub fn set_approval_policy(&mut self, policy: ApprovalPolicy) {
         self.approval_policy = policy;
+        self.history = Default::default();
         self.reset_approvals();
     }
     pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
@@ -115,6 +118,7 @@ impl CodingAgent {
     pub fn set_file_access(&mut self, access: FileAccess) {
         self.last_usage = None;
         self.file_access = Ok(access);
+        self.history = Default::default();
         self.reset_approvals();
     }
     pub fn set_context_window(&mut self, tokens: Option<usize>) {
@@ -172,12 +176,17 @@ impl CodingAgent {
     pub fn cwd(&self) -> &Path {
         &self.session.cwd
     }
+    pub fn undo(&mut self) -> Result<String> {
+        self.history.undo()
+    }
+
     pub fn clear(&mut self) {
         self.context_summary = None;
         self.summary_model = None;
         self.last_usage = None;
         self.session = Session::new(self.session.cwd.clone());
         self.session_path = None;
+        self.history = Default::default();
         self.reset_approvals();
     }
 
@@ -197,6 +206,7 @@ impl CodingAgent {
         self.session = session;
         self.last_usage = None;
         self.session_path = Some(path.to_owned());
+        self.history = Default::default();
         self.reset_approvals();
         Ok(())
     }
@@ -212,6 +222,7 @@ impl CodingAgent {
         prompt: &str,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
+        self.history.begin();
         self.prepare_log()?;
         if let (Some(path), Some(selection)) = (&self.session_path, &self.session.model_selection) {
             if self.session_dir.is_some() {
@@ -715,7 +726,11 @@ impl CodingAgent {
                                     if *cancel.borrow() {
                                         Err(anyhow::anyhow!("cancelled before file change"))
                                     } else {
-                                        plan.apply()
+                                        let result = plan.apply();
+                                        if result.is_ok() {
+                                            self.history.record(plan);
+                                        }
+                                        result
                                     }
                                 } else {
                                     tools::execute_cancellable(

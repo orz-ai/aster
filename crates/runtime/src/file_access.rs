@@ -202,6 +202,7 @@ pub(crate) struct Change {
     root: Root,
     relative: PathBuf,
     path: String,
+    permissions: Option<cap_std::fs::Permissions>,
     before: Option<String>,
     after: Option<String>,
 }
@@ -253,6 +254,9 @@ impl Change {
             let mut file = dir
                 .open_with(path, OpenOptions::new().write(true).create_new(true))
                 .context(conflict)?;
+            if let Some(perms) = &self.permissions {
+                file.set_permissions(perms.clone())?;
+            }
             file.write_all(self.after.as_ref().unwrap().as_bytes())?;
         } else {
             let mut file = dir
@@ -303,6 +307,7 @@ impl FileAccess {
         };
         let path = field("path")?;
         let (mut root, mut relative) = self.target(cwd, path, false, true)?;
+        let mut permissions = None;
         let before = match root.dir.symlink_metadata(&relative) {
             Ok(meta) => {
                 if !meta.is_file() {
@@ -310,6 +315,7 @@ impl FileAccess {
                 }
                 (root, relative) = self.target(cwd, path, true, true)?;
                 let mut file = root.dir.open(&relative)?;
+                permissions = Some(file.metadata()?.permissions());
                 check_file(&file)?;
                 let mut text = String::new();
                 file.read_to_string(&mut text)?;
@@ -331,12 +337,89 @@ impl FileAccess {
             }
         };
         Ok(Some(Change {
+            permissions,
             root,
             relative,
             path: path.into(),
             before,
             after,
         }))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    turns: Vec<Vec<Change>>,
+    new_turn: bool,
+}
+
+impl History {
+    pub fn begin(&mut self) {
+        self.new_turn = true;
+    }
+
+    pub fn record(&mut self, mut change: Change) {
+        if change.before == change.after {
+            return;
+        }
+        if self.new_turn || self.turns.is_empty() {
+            self.turns.push(Vec::new());
+            self.new_turn = false;
+        }
+        // Keep the inverse, in execution order. This also handles multiple
+        // edits to one file and turns interrupted midway through execution.
+        std::mem::swap(&mut change.before, &mut change.after);
+        self.turns.last_mut().unwrap().push(change);
+    }
+
+    pub fn undo(&mut self) -> Result<String> {
+        let turn = self
+            .turns
+            .last_mut()
+            .context("当前会话没有可撤销的文件修改")?;
+        {
+            let mut expected = std::collections::HashMap::new();
+            for change in turn.iter().rev() {
+                let path = change.root.path.join(&change.relative);
+                let conflict = format!("撤销冲突：{} 已被其他操作修改，未执行撤销", change.path);
+                if let Some(later) = expected.insert(path, &change.after) {
+                    if later != &change.before {
+                        bail!("{conflict}")
+                    }
+                } else {
+                    let dir = &change.root.dir;
+                    match dir.symlink_metadata(&change.relative) {
+                        Ok(meta) if meta.is_file() && change.before.is_some() => {
+                            let mut file = dir.open(&change.relative)?;
+                            check_file(&file)?;
+                            let mut text = String::new();
+                            file.read_to_string(&mut text).context(conflict.clone())?;
+                            if Some(&text) != change.before.as_ref() {
+                                bail!("{conflict}")
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound
+                                && change.before.is_none() => {}
+                        _ => bail!("{conflict}"),
+                    }
+                }
+            }
+        }
+        let mut done = Vec::new();
+        while let Some(change) = turn.last() {
+            change.apply().with_context(|| {
+                format!("撤销停止，已回退 {} 项，剩余 {} 项", done.len(), turn.len())
+            })?;
+            done.push(format!("{:?}", change.path));
+            turn.pop();
+        }
+        self.turns.pop();
+        Ok(format!(
+            "已撤销 {} 项文件修改：{}。不包含 Shell 命令的副作用。",
+            done.len(),
+            done.join("、")
+        ))
     }
 }
 
@@ -368,6 +451,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[test]
+    fn undo_preflights_whole_turn_and_preserves_external_edits() {
+        let f = Fixture::new();
+        let access = FileAccess::new(&f.work, &[], &[]).unwrap();
+        let a = f.work.join("a");
+        let b = f.work.join("b");
+        std::fs::write(&a, "original").unwrap();
+        let mut history = History::default();
+        let apply = |history: &mut History, name, path, text| {
+            let change = access
+                .plan(
+                    &f.work,
+                    name,
+                    &serde_json::json!({"path":path,"content":text}),
+                )
+                .unwrap()
+                .unwrap();
+            change.apply().unwrap();
+            history.record(change);
+        };
+        history.begin();
+        apply(&mut history, "write", "a", "first");
+        apply(&mut history, "write", "a", "second");
+        apply(&mut history, "write", "b", "new");
+        history.begin();
+        apply(&mut history, "delete", "b", "");
+        history.undo().unwrap();
+        std::fs::write(&a, "mine").unwrap();
+        assert!(history.undo().is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "new");
+        std::fs::write(&a, "second").unwrap();
+        history.undo().unwrap();
+        assert!(!b.exists());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "original");
+        assert!(history.undo().is_err());
     }
 
     #[test]
