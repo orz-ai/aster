@@ -1762,8 +1762,14 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     let context = match app.context_usage {
         Some((used, window, fallback, _, _, _)) => {
             let limit = window
-                .filter(|_| !fallback)
-                .map(|n| format!("/{}", compact_tokens(n)))
+                .filter(|&n| !fallback && n > 0)
+                .map(|n| {
+                    format!(
+                        "/{} ({:.0}%)",
+                        compact_tokens(n),
+                        used as f64 * 100.0 / n as f64
+                    )
+                })
                 .unwrap_or_default();
             format!("~{}{limit}", compact_tokens(used))
         }
@@ -2617,11 +2623,11 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k · ") && !wide.contains("/33k"));
+        assert!(wide.contains("~12k · ") && !wide.contains("/33k") && !wide.contains('%'));
         app.context_usage.as_mut().unwrap().2 = false;
         assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
             .to_string()
-            .contains("~12k/33k · "));
+            .contains("~12k/33k (38%) · "));
         app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
         assert!(!wide.contains("/status"));
