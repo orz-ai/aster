@@ -46,6 +46,8 @@ pub struct UsageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
+    pub windows: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
     pub usage: Option<UsageSnapshot>,
     pub id: Uuid,
     pub cwd: PathBuf,
@@ -67,6 +69,7 @@ impl Session {
             cwd,
             messages: Vec::new(),
             stops: Vec::new(),
+            windows: Default::default(),
             usage: None,
             undone: Vec::new(),
             context_summary: None,
@@ -93,6 +96,7 @@ impl Session {
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
+                windows: Default::default(),
                 usage: None,
                 undone: Vec::new(),
                 context_summary: None,
@@ -116,6 +120,7 @@ impl Session {
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
             stops: Vec::new(),
+            windows: Default::default(),
             usage: None,
             undone: Vec::new(),
             context_summary: None,
@@ -127,6 +132,17 @@ impl Session {
                 .with_context(|| format!("parse session {}", path.display()))?;
             if record["type"] == "delta" {
                 draft.push_str(record["text"].as_str().context("invalid stream delta")?);
+            }
+            if record["type"] == "context_window" {
+                if let (Some(key), Some(n)) = (
+                    record["identity"].as_str(),
+                    record["tokens"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n >= 1024),
+                ) {
+                    session.windows.insert(key.to_owned(), n);
+                }
             }
             if record["type"] == "stop" {
                 draft.clear();
@@ -226,6 +242,12 @@ impl Session {
             &mut file,
             &json!({"type":"session", "version":2, "id":self.id, "cwd":self.cwd}),
         )?;
+        for (key, tokens) in &self.windows {
+            write_record(
+                &mut file,
+                &json!({"type":"context_window","identity":key,"tokens":tokens}),
+            )?;
+        }
         for (i, message) in self.messages.iter().enumerate() {
             write_record(
                 &mut file,
@@ -295,6 +317,14 @@ impl Session {
         write_record(
             &mut file,
             &json!({"type":"context_summary", "summary":summary}),
+        )
+    }
+
+    pub fn append_window(path: &Path, key: &str, tokens: usize) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(
+            &mut file,
+            &json!({"type":"context_window","identity":key,"tokens":tokens}),
         )
     }
 

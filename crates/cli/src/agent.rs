@@ -110,6 +110,10 @@ impl Agent {
         self.inner.refresh_context();
     }
     pub fn set_ui(&mut self, sender: Sender<UiEvent>) {
+        let preview = sender.clone();
+        self.inner.set_tool_preview(Arc::new(move |text| {
+            let _ = preview.send(UiEvent::ToolPreview(text));
+        }));
         self.inner
             .set_event_handler(terminal_events(false, Some(sender)));
     }

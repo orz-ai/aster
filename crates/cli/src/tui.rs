@@ -31,6 +31,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub enum UiEvent {
     Delta(String),
     ContextUsage(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool),
+    ToolPreview(String),
     ToolStart {
         name: String,
         arguments: String,
@@ -548,7 +549,7 @@ impl App {
                     let label = if fallback {
                         "保守压缩阈值，并非模型实际窗口"
                     } else {
-                        "配置或供应商提供的窗口"
+                        "配置、供应商或本会话保存的窗口"
                     };
                     let usage = match (input, output) {
                         (Some(i), Some(o)) => {
@@ -860,10 +861,13 @@ impl App {
                 }
                 self.messages.last_mut().unwrap().text.push_str(&text);
             }
+            UiEvent::ToolPreview(text) => self.work.preview = text,
             UiEvent::ToolStart { name, arguments } => {
+                self.work.preview.clear();
                 self.messages.push(work::call(&name, &arguments))
             }
             UiEvent::ToolEnd { error, output } => {
+                self.work.preview.clear();
                 if let Some(m) = self
                     .messages
                     .iter_mut()
@@ -1756,14 +1760,19 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         );
     }
     let context = match app.context_usage {
-        Some((used, window, fallback, _, _, compacted)) => {
-            let limit = window.map_or_else(|| "?".into(), compact_tokens);
-            format!(
-                "~{}/{limit}{}{}",
-                compact_tokens(used),
-                if fallback { "*" } else { "" },
-                if compacted { "+" } else { "" }
-            )
+        Some((used, window, fallback, _, _, _)) => {
+            let limit = window
+                .filter(|&n| n > 0)
+                .map(|n| {
+                    format!(
+                        "/{} ({}{:.0}%)",
+                        compact_tokens(n),
+                        if fallback { "本地预算 " } else { "" },
+                        used as f64 * 100.0 / n as f64
+                    )
+                })
+                .unwrap_or_default();
+            format!("~{}{limit}", compact_tokens(used))
         }
         None => "--".into(),
     };
@@ -1776,20 +1785,12 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         "Esc 停止"
     } else if app.scroll.offset > 0 {
         "Esc 回到底部"
-    } else if width >= 56
-        && app
-            .messages
-            .iter()
-            .any(|m| matches!(m.role, Role::Tool | Role::ToolError))
-    {
-        "Ctrl+O 执行详情"
-    } else if width >= 80 {
-        "/status · /help"
     } else {
-        "/help"
+        ""
     };
-    let show_hint = (app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
-        || width >= context.width() + hint.width() + 12;
+    let show_hint = !hint.is_empty()
+        && ((app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
+            || width >= context.width() + hint.width() + 12);
     let hint_width = if show_hint { hint.width() + 3 } else { 0 };
     let content_width = width.saturating_sub(hint_width);
     let context = clip_columns(&context, content_width);
@@ -2604,7 +2605,7 @@ mod tests {
             connect_picker: None,
             cancel_turn: None,
             approval: None,
-            context_usage: Some((12_345, Some(32_768), true, Some(4567), Some(890), true)),
+            context_usage: Some((12_345, Some(128_000), true, Some(4567), Some(890), true)),
         };
         for width in 1..=120 {
             let line = footer_line(&app, width, Color::Cyan, Color::Gray);
@@ -2623,9 +2624,22 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k/33k*+"));
+        assert!(wide.contains("~12k/128k (本地预算 10%) · "));
+        app.context_usage.as_mut().unwrap().2 = false;
+        assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
+            .to_string()
+            .contains("~12k/128k (10%) · "));
+        app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
-        assert!(wide.contains("/status"));
+        assert!(!wide.contains("/status"));
+        app.messages.push(Message {
+            role: Role::Tool,
+            text: "read file".into(),
+        });
+        assert_eq!(
+            footer_line(&app, 120, Color::Cyan, Color::Gray).to_string(),
+            wide
+        );
         let (cancel, _) = tokio::sync::watch::channel(false);
         app.busy = true;
         app.cancel_turn = Some(cancel);
@@ -2640,7 +2654,7 @@ mod tests {
         let details = &app.messages.last().unwrap().text;
         assert!(details.contains(model));
         assert!(details.contains("12345"));
-        assert!(details.contains("32768"));
+        assert!(details.contains("128000"));
         assert!(details.contains("保守压缩阈值"));
         assert!(details.contains("4567"));
         assert!(details.contains("890"));
@@ -3223,24 +3237,6 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         app.submit(&tx).unwrap();
         app.receive(UiEvent::Delta("intermediate".into()));
-        for (cmd, output) in [
-            (
-                "git status",
-                format!("exit code: 0\n{}TAIL", "row\n".repeat(400)),
-            ),
-            ("cargo check", "exit code: 2\nfailed".into()),
-        ] {
-            app.receive(UiEvent::ToolStart {
-                name: "bash".into(),
-                arguments: serde_json::json!({"command":cmd}).to_string(),
-            });
-            app.receive(UiEvent::ToolEnd {
-                error: false,
-                output,
-            });
-        }
-        app.receive(UiEvent::Delta("final answer".into()));
-        app.receive(UiEvent::Finished(Ok(true)));
         let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
         let mut screen = |app: &mut App| {
             // Compare the composed frame, including cells underneath wide glyphs.
@@ -3253,6 +3249,31 @@ mod tests {
                 .map(|c| c.symbol())
                 .collect::<String>()
         };
+        for (cmd, output) in [
+            (
+                "git status",
+                format!("exit code: 0\n{}TAIL", "row\n".repeat(400)),
+            ),
+            ("cargo check", "exit code: 2\nfailed".into()),
+        ] {
+            app.receive(UiEvent::ToolStart {
+                name: "bash".into(),
+                arguments: serde_json::json!({"command":cmd}).to_string(),
+            });
+            app.receive(UiEvent::ToolPreview(
+                "hidden-first\nsecond\nthird\nfourth\nlatest".into(),
+            ));
+            let live = screen(&mut app);
+            assert!(live.contains("intermediate") && live.contains(cmd) && live.contains("latest"));
+            assert!(!live.contains("hidden-first"));
+            app.receive(UiEvent::ToolEnd {
+                error: false,
+                output,
+            });
+        }
+        assert!(screen(&mut app).contains("exit code: 2"));
+        app.receive(UiEvent::Delta("final answer".into()));
+        app.receive(UiEvent::Finished(Ok(true)));
         let key = |app: &mut App, code| {
             assert!(app.work.key(
                 KeyEvent::new(code, KeyModifiers::NONE),

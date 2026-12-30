@@ -86,7 +86,7 @@ pub(crate) async fn execute_with_access(
     args: &Value,
 ) -> Result<String> {
     let (_sender, mut cancel) = tokio::sync::watch::channel(false);
-    execute_cancellable(access, cwd, name, args, &mut cancel).await
+    execute_cancellable(access, cwd, name, args, &mut cancel, None).await
 }
 
 pub(crate) async fn execute_cancellable(
@@ -95,8 +95,18 @@ pub(crate) async fn execute_cancellable(
     name: &str,
     args: &Value,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
+    preview: Option<&domain::OutputHandler>,
 ) -> Result<String> {
-    execute_with_timeout(access, cwd, name, args, cancel, Duration::from_secs(120)).await
+    execute_with_timeout(
+        access,
+        cwd,
+        name,
+        args,
+        cancel,
+        Duration::from_secs(120),
+        preview,
+    )
+    .await
 }
 
 async fn execute_with_timeout(
@@ -106,6 +116,7 @@ async fn execute_with_timeout(
     args: &Value,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     timeout_duration: Duration,
+    preview: Option<&domain::OutputHandler>,
 ) -> Result<String> {
     if *cancel.borrow() {
         bail!("Tool was not executed because the response was stopped.");
@@ -158,7 +169,7 @@ async fn execute_with_timeout(
             let pid = child.id().context("command process ID unavailable")?;
             #[cfg(unix)]
             let mut guard = ProcessGroupGuard(Some(pid));
-            let output = child.wait_with_output();
+            let output = collect_output(child, preview);
             tokio::pin!(output);
             let timeout = tokio::time::sleep(timeout_duration);
             tokio::pin!(timeout);
@@ -402,6 +413,61 @@ async fn terminate_process_tree(_: u32) -> Result<()> {
     bail!("process-tree cleanup unsupported on this platform")
 }
 
+// Drain both pipes concurrently inside the cancellable child future. Keep the
+// final result in stdout/stderr order, but show a bounded tail in arrival order.
+async fn collect_output(
+    mut child: tokio::process::Child,
+    preview: Option<&domain::OutputHandler>,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let drain = async {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut a, mut b) = ([0u8; 4096], [0u8; 4096]);
+        let (mut out_done, mut err_done) = (false, false);
+        let mut tail = Vec::new();
+        let mut dirty = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(80));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !out_done || !err_done {
+            let (dest, chunk) = tokio::select! {
+                read=stdout.read(&mut a), if !out_done=>{
+                    let n=read?;
+                    if n==0{out_done=true;continue}
+                    (&mut out,&a[..n])
+                }
+                read=stderr.read(&mut b), if !err_done=>{
+                    let n=read?;
+                    if n==0{err_done=true;continue}
+                    (&mut err,&b[..n])
+                }
+                _=tick.tick(),if dirty=>{
+                    if let Some(send)=preview{send(String::from_utf8_lossy(&tail).into_owned());}
+                    dirty=false;
+                    continue
+                }
+            };
+            let keep = chunk.len().min(100_001usize.saturating_sub(dest.len()));
+            dest.extend_from_slice(&chunk[..keep]);
+            if preview.is_some() {
+                tail.extend_from_slice(chunk);
+                if tail.len() > 8192 {
+                    tail.drain(..tail.len() - 8192);
+                }
+                dirty = true;
+            }
+        }
+        Ok::<_, std::io::Error>((out, err))
+    };
+    let (status, (stdout, stderr)) = tokio::try_join!(child.wait(), drain)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn format_output(output: std::process::Output) -> String {
     let mut text = format!(
         "exit code: {}\n{}{}",
@@ -427,6 +493,35 @@ fn format_output(output: std::process::Output) -> String {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    #[tokio::test]
+    async fn previews_both_pipes_before_command_can_finish() {
+        let dir = std::env::temp_dir().join(format!("aster-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let ready = dir.join("previewed");
+        let preview: domain::OutputHandler = std::sync::Arc::new(move |text| {
+            if text.contains("stdout-ready") && text.contains("stderr-ready") {
+                std::fs::write(&ready, "ok").unwrap();
+            }
+        });
+        let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+        let args = json!({"command":"echo stdout-ready; echo stderr-ready >&2; while [ ! -f previewed ]; do sleep 0.02; done; echo done"});
+        let result = execute_with_timeout(
+            &access,
+            &dir,
+            "bash",
+            &args,
+            &mut cancel,
+            Duration::from_secs(4),
+            Some(&preview),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "exit code: 0\nstdout-ready\ndone\nstderr-ready\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     async fn stopped_command(timeout: Duration, cancel_after_start: bool) {
         let dir = std::env::temp_dir().join(format!("aster-process-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -435,7 +530,7 @@ mod tests {
         // Both child and grandchild remain in the shell's process group.
         let args = json!({"command": "( (sleep 2; echo survived > survived) & echo ready > ready; wait ) & wait"});
         let (result, ()) = tokio::join!(
-            execute_with_timeout(&access, &dir, "bash", &args, &mut cancel, timeout),
+            execute_with_timeout(&access, &dir, "bash", &args, &mut cancel, timeout, None),
             async {
                 if cancel_after_start {
                     tokio::time::timeout(Duration::from_secs(5), async {
@@ -492,7 +587,8 @@ mod tests {
                 "bash",
                 &args,
                 &mut cancel,
-                Duration::from_secs(10)
+                Duration::from_secs(10),
+                None
             ),
             async {
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -537,6 +633,7 @@ mod tests {
             "write",
             &json!({"path": "file", "content": "text"}),
             &mut cancel,
+            None,
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("not executed"));
