@@ -9,6 +9,7 @@ mod markdown;
 mod model_catalog;
 mod providers;
 mod terminal_backend;
+mod transcript;
 mod tui;
 
 use std::io::{IsTerminal, Read, Write};

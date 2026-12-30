@@ -57,18 +57,29 @@ fn status_error(status: StatusCode, detail: String) -> BackendError {
     }
 }
 
-async fn is_context_limit(response: Response) -> bool {
+enum Rejection {
+    Context,
+    StreamOptions,
+    Other,
+}
+async fn rejection(response: Response) -> Rejection {
     // Inspect only a bounded error payload and never include it in the error shown to users.
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(Ok(chunk)) = stream.next().await {
         if bytes.len() + chunk.len() > 16_384 {
-            return false;
+            return Rejection::Other;
         }
         bytes.extend_from_slice(&chunk);
     }
+    let detail = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    let other = if detail.contains("stream_options") || detail.contains("include_usage") {
+        Rejection::StreamOptions
+    } else {
+        Rejection::Other
+    };
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
+        return other;
     };
     let matched = [
         body.pointer("/error/code"),
@@ -84,7 +95,11 @@ async fn is_context_limit(response: Response) -> bool {
             "context_length_exceeded" | "model_context_window_exceeded" | "context_window_exceeded"
         )
     });
-    matched
+    if matched {
+        Rejection::Context
+    } else {
+        other
+    }
 }
 
 fn retryable_network(error: &reqwest::Error) -> bool {
@@ -117,12 +132,37 @@ fn backoff(attempt: usize) -> Duration {
 }
 
 pub(crate) async fn send(request: RequestBuilder) -> Result<Response, BackendError> {
-    send_with_attempts(request, MAX_ATTEMPTS).await
+    send_with_attempts(request, MAX_ATTEMPTS, None).await
+}
+
+pub(crate) async fn send_chat(
+    request: RequestBuilder,
+    body: &serde_json::Value,
+    unsupported: &std::sync::atomic::AtomicBool,
+) -> Result<Response, BackendError> {
+    if unsupported.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("ASTER_REQUEST_USAGE").as_deref() == Ok("0")
+    {
+        return send(request.json(body)).await;
+    }
+    let mut measured = body.clone();
+    measured["stream_options"] = serde_json::json!({"include_usage":true});
+    let primary = request
+        .try_clone()
+        .ok_or_else(|| BackendError::Request("cannot copy chat request".into()))?
+        .json(&measured);
+    send_with_attempts(
+        primary,
+        MAX_ATTEMPTS,
+        Some((request.json(body), unsupported)),
+    )
+    .await
 }
 
 async fn send_with_attempts(
-    request: RequestBuilder,
+    mut request: RequestBuilder,
     max_attempts: usize,
+    mut fallback: Option<(RequestBuilder, &std::sync::atomic::AtomicBool)>,
 ) -> Result<Response, BackendError> {
     for attempt in 0..max_attempts {
         let current = request.try_clone().ok_or_else(|| {
@@ -138,10 +178,20 @@ async fn send_with_attempts(
                     return Err(status_error(status, format!("server requested retry after {} seconds; exceeds automatic retry limit", requested.unwrap().as_secs())));
                 }
                 if !retry {
-                    if matches!(status.as_u16(), 400 | 413 | 422)
-                        && is_context_limit(response).await
-                    {
-                        return Err(BackendError::ContextLimit);
+                    if matches!(status.as_u16(), 400 | 413 | 422) {
+                        match rejection(response).await {
+                            Rejection::Context => return Err(BackendError::ContextLimit),
+                            Rejection::StreamOptions
+                                if status.as_u16() != 413 && attempt + 1 < max_attempts =>
+                            {
+                                if let Some((plain, unsupported)) = fallback.take() {
+                                    unsupported.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    request = plain;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     let detail = if retryable_status(status) && attempt > 0 {
                         format!("failed after {} attempts", attempt + 1)
@@ -303,7 +353,9 @@ mod tests {
             .timeout(Duration::from_millis(30))
             .build()
             .unwrap();
-        let error = send_with_attempts(client.post(url), 2).await.unwrap_err();
+        let error = send_with_attempts(client.post(url), 2, None)
+            .await
+            .unwrap_err();
         assert!(matches!(error, BackendError::Timeout(_)));
         assert_eq!(count.load(Ordering::SeqCst), 2);
         task.abort();
@@ -395,6 +447,36 @@ mod tests {
         assert!(matches!(error, BackendError::Server { status: 503, .. }));
         assert!(error.to_string().contains("exceeds automatic retry limit"));
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_usage_option_is_removed_once_and_remembered() {
+        let (url, count, task) = server(
+            vec![
+                response(
+                    "400 Bad Request",
+                    "",
+                    r#"{"error":{"param":"stream_options","message":"unsupported"}}"#,
+                ),
+                response("200 OK", "", "ok"),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        let unsupported = std::sync::atomic::AtomicBool::new(false);
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            send_chat(
+                client.post(&url),
+                &serde_json::json!({"stream":true}),
+                &unsupported,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(unsupported.load(Ordering::Relaxed));
+        assert_eq!(count.load(Ordering::SeqCst), 3);
         task.abort();
     }
 

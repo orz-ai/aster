@@ -163,7 +163,7 @@ Model requests distinguish authentication failures, rate limits, timeouts, conne
 
 ### Long conversations
 
-The status line distinguishes estimated current context from the input and output token counts reported by the provider for the last request. When usage is available, Aster uses it as a baseline and estimates subsequent messages; without it, the entire count is a rough estimate. This is not a model-specific tokenizer and is not a billing figure. ChatGPT Responses usage and non-streaming OpenAI-compatible usage are captured when returned. For streaming Chat Completions, Aster requests usage on the official OpenAI endpoint; set `ASTER_REQUEST_USAGE=1` for compatible providers that support `stream_options.include_usage`. Some providers omit usage or reject this option. In PowerShell, set it with `$env:ASTER_REQUEST_USAGE="1"` before starting Aster.
+The footer estimates the current context. Use `/status` to see the latest recorded provider input and output counts. Aster saves them with the reply and estimates only subsequent messages. Reopening a session restores this baseline if the model, request history, system prompt and tools still match. Older logs without usage use a local estimate of the active context, including any summary. These estimates are unsuitable for billing. Streaming Chat Completions request usage by default. If the endpoint explicitly rejects the option, Aster retries without it. Set `ASTER_REQUEST_USAGE=0` to disable it.
 
 Aster uses the context window supplied by model metadata when available. `--context-window 128000` overrides it. When neither is available, Aster uses 32,768 tokens as a **conservative compaction threshold**, not as a claim about the model's real limit, and labels it in the status line. The configured or fallback threshold triggers compaction at 75% of its value. A model with a smaller actual window may still reject a request before that point.
 
@@ -215,3 +215,13 @@ Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 
 ### Activity
 
 Use `/activity` for the latest turn or `/activity all` for the entire conversation, including sessions reopened via `/sessions`. The report pairs calls with results and flags failures, interruptions, denials, unknown outcomes and completed undos. It shows known command names and selected subcommands, hiding arguments, file contents, raw output and paths matching sensitive patterns. Treat the original session logs and chat transcript as sensitive.
+
+### Terminal formatting
+
+Replies support heading levels, emphasis, strikethrough, links, nested quotes, task lists, definition lists, footnotes and tables. GitHub alerts use distinct colors. Fenced `diff` and `patch` blocks highlight additions and deletions. Wrapped list items keep their indentation, and narrow tables switch to labeled fields.
+
+Images display alt text and the destination without downloading files. Math retains its LaTeX source. HTML is shown as text, with inline `<br>` rendered as a line break.
+
+### Inspect execution
+
+Tool activity starts collapsed, leaving the final reply visible. Click a summary or command to expand or collapse it. Press `Ctrl+O` to open the latest group or ↑ in an empty editor to select it. Use ↑ / ↓ to navigate, Enter to toggle details and PgUp / PgDn to scroll. Press `Ctrl+O` again to return to the bottom. Esc still stops an active turn. Expanded details can include sensitive commands and output.

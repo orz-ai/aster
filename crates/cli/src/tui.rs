@@ -1,3 +1,4 @@
+mod work;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -201,6 +202,7 @@ struct Message {
 }
 
 struct App {
+    work: work::Work,
     model: String,          // 当前使用的模型名，如 "gpt-4o"
     cwd: String,            // 当前工作目录（current working directory）
     messages: Vec<Message>, // 对话历史，消息列表
@@ -282,6 +284,7 @@ impl App {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: agent.session_dir().map(|p| p.to_owned()),
@@ -520,6 +523,7 @@ impl App {
             self.busy = true;
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
+            self.work = Default::default();
             self.messages.clear();
             self.context_usage = None;
             self.session_path = None;
@@ -547,8 +551,10 @@ impl App {
                         "配置或供应商提供的窗口"
                     };
                     let usage = match (input, output) {
-                        (Some(i), Some(o)) => format!("上次供应商用量: 输入 {i} · 输出 {o} token"),
-                        _ => "上次供应商用量: 未返回".into(),
+                        (Some(i), Some(o)) => {
+                            format!("最近一次有记录的供应商用量: 输入 {i} · 输出 {o} token")
+                        }
+                        _ => "无可用的供应商记录，按当前消息和工具估算".into(),
                     };
                     format!(
                         "当前上下文: 约 {used} token{}\n窗口: {window} token（{label}）\n{usage}",
@@ -718,6 +724,7 @@ impl App {
         } else if prompt.starts_with('/') {
             self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
+            self.work.begin(self.messages.len());
             self.messages.push(Message {
                 role: Role::User,
                 text: prompt.clone(),
@@ -747,6 +754,7 @@ impl App {
                         self.cwd = session.cwd.display().to_string();
                         self.session_path = Some(path);
                         self.context_usage = None;
+                        self.work = Default::default();
                         self.messages = session_messages(&session);
                         self.scroll = ScrollState::default();
                     }
@@ -852,28 +860,21 @@ impl App {
                 }
                 self.messages.last_mut().unwrap().text.push_str(&text);
             }
-            UiEvent::ToolStart { name, arguments } => self.messages.push(Message {
-                role: Role::Tool,
-                text: format!("{name}  {arguments}"),
-            }),
+            UiEvent::ToolStart { name, arguments } => {
+                self.messages.push(work::call(&name, &arguments))
+            }
             UiEvent::ToolEnd { error, output } => {
-                if let Some(message) = self
+                if let Some(m) = self
                     .messages
-                    .last_mut()
-                    .filter(|message| message.role == Role::Tool)
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.role == Role::Tool && !m.text.contains('\n'))
                 {
-                    let preview: String = output.chars().take(1200).collect();
-                    if error {
-                        message.role = Role::ToolError;
-                    }
-                    message.text.push('\n');
-                    message.text.push_str(&preview);
-                    if output.chars().count() > 1200 {
-                        message.text.push_str("…");
-                    }
+                    work::complete(m, error, &output);
                 }
             }
             UiEvent::Finished(result) => {
+                self.work.finish(&result);
                 self.busy = false;
                 self.cancel_turn = None;
                 self.approval = None;
@@ -889,6 +890,7 @@ impl App {
 
 fn session_messages(session: &storage::session::Session) -> Vec<Message> {
     let mut messages = Vec::new();
+    let mut calls = std::collections::HashMap::new();
     for (index, item) in session.messages.iter().enumerate() {
         for stop in session
             .stops
@@ -911,15 +913,19 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
                                 text: text.clone(),
                             })
                         }
-                        domain::ContentBlock::ToolCall { call } => messages.push(Message {
-                            role: Role::Tool,
-                            text: format!("{}  {}", call.name, call.arguments),
-                        }),
+                        domain::ContentBlock::ToolCall { call } => {
+                            calls.insert(&call.id, messages.len());
+                            messages.push(work::call(&call.name, &call.arguments));
+                        }
                         _ => {}
                     }
                 }
             }
             domain::Message::ToolResult { result } => {
+                if let Some(i) = calls.remove(&result.call_id) {
+                    work::complete(&mut messages[i], result.is_error, &result.output);
+                    continue;
+                }
                 messages.push(Message {
                     role: if result.is_error {
                         Role::ToolError
@@ -1005,7 +1011,7 @@ struct TerminalProfile {
 }
 
 struct Screen {
-    terminal: Terminal<TerminalBackend<Stdout>>,
+    terminal: Terminal<TerminalBackend<io::BufWriter<Stdout>>>,
     keyboard_enhanced: bool,
 }
 impl Screen {
@@ -1028,7 +1034,9 @@ impl Screen {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        match Terminal::new(TerminalBackend::new(stdout)) {
+        match Terminal::new(TerminalBackend::new(io::BufWriter::with_capacity(
+            65536, stdout,
+        ))) {
             Ok(mut terminal) => {
                 let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement()
                     .unwrap_or(false)
@@ -1086,6 +1094,7 @@ pub fn interactive(
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
     agent.set_ui(event_tx.clone());
+    agent.refresh_context();
     let approval_events = event_tx.clone();
     agent.set_approval_handler(Arc::new(move |request| {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -1130,6 +1139,7 @@ pub fn interactive(
                         Some(error) => Err(error.to_owned()),
                         None => Ok(agent.model().to_owned()),
                     }));
+                    agent.refresh_context();
                 }
                 Command::SelectModel(selection) => {
                     let result = agent
@@ -1138,6 +1148,7 @@ pub fn interactive(
                         .map(|_| agent.model().to_owned())
                         .map_err(|e| format!("{e:#}"));
                     let _ = event_tx.send(UiEvent::ModelChanged(result));
+                    agent.refresh_context();
                 }
                 Command::ReloadConfig => {
                     let result = agent
@@ -1148,6 +1159,7 @@ pub fn interactive(
                         })
                         .map_err(|e| format!("{e:#}"));
                     let _ = event_tx.send(UiEvent::ModelChanged(result));
+                    agent.refresh_context();
                 }
                 Command::ChatgptLogin(account_id) => {
                     let result = runtime
@@ -1178,6 +1190,7 @@ pub fn interactive(
                         })
                         .map_err(|error| format!("{error:#}"));
                     let _ = event_tx.send(UiEvent::ModelsRefreshed(result));
+                    agent.refresh_context();
                 }
                 Command::DeleteChatgpt(id) => {
                     let revoked = runtime.block_on(crate::chatgpt::revoke(&id));
@@ -1197,6 +1210,9 @@ pub fn interactive(
                         agent.session().id.to_string(),
                         agent.session_path().map(|p| p.to_owned()),
                     ));
+                    if !matches!(result, Ok(true)) {
+                        agent.refresh_context();
+                    }
                     if event_tx.send(UiEvent::Finished(result)).is_err() {
                         break;
                     }
@@ -1270,6 +1286,7 @@ pub fn interactive(
                     picker.selected = 0;
                     continue;
                 }
+                app.work.selected = None;
                 app.input
                     .insert_str(app.cursor, &text.replace("\r\n", "\n"));
                 app.cursor += text.replace("\r\n", "\n").len();
@@ -1537,6 +1554,16 @@ pub fn interactive(
                 if key.code == KeyCode::Esc && app.stop_turn() {
                     continue;
                 }
+                if app
+                    .work
+                    .key(key, &app.messages, &mut app.scroll, app.input.is_empty())
+                {
+                    continue;
+                }
+                if key.code == KeyCode::Esc && app.input.is_empty() {
+                    app.scroll.offset = 0;
+                    continue;
+                }
                 match key.code {
                     KeyCode::Tab => {
                         app.complete_slash_selection();
@@ -1605,7 +1632,7 @@ pub fn interactive(
                     _ => {}
                 }
             }
-            Event::Mouse(mouse) if !app.modal_open() => handle_mouse(&mut app, mouse.kind),
+            Event::Mouse(mouse) => dispatch_mouse(&mut app, mouse),
             _ => {}
         }
     }
@@ -1620,12 +1647,44 @@ fn is_newline_key(key: KeyEvent) -> bool {
         || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
 }
 
+fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if app.modal_open() {
+        return;
+    }
+    if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) {
+        if mouse.modifiers.is_empty() && app.slash_matches().is_empty() {
+            app.work.click(mouse.column, mouse.row);
+        }
+    } else {
+        handle_mouse(app, mouse.kind);
+    }
+}
+
 fn handle_mouse(app: &mut App, kind: MouseEventKind) {
     match kind {
         MouseEventKind::ScrollUp => app.scroll.up(3),
         MouseEventKind::ScrollDown => app.scroll.down(3),
         _ => {}
     }
+}
+
+// Normalize only display text. Preserve the original transcript and tool results.
+fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|c| c.is_control() && c != '\n') {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('�'),
+            c => out.push(c),
+        }
+    }
+    out.into()
 }
 
 fn wrapped(text: &str, width: usize) -> Vec<String> {
@@ -1683,6 +1742,19 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     if width == 0 {
         return Line::default();
     }
+    if app.work.selected.is_some() {
+        return Line::styled(
+            clip_columns(
+                if app.cancel_turn.is_some() {
+                    " ↑↓ 选择 · Enter 展开/收起 · Ctrl+O 返回 · Esc 停止"
+                } else {
+                    " ↑↓ 选择 · Enter 展开/收起 · Esc 回到底部"
+                },
+                width,
+            ),
+            Style::default().fg(accent),
+        );
+    }
     let context = match app.context_usage {
         Some((used, window, fallback, _, _, compacted)) => {
             let limit = window.map_or_else(|| "?".into(), compact_tokens);
@@ -1702,6 +1774,15 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     };
     let hint = if app.busy && app.cancel_turn.is_some() {
         "Esc 停止"
+    } else if app.scroll.offset > 0 {
+        "Esc 回到底部"
+    } else if width >= 56
+        && app
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, Role::Tool | Role::ToolError))
+    {
+        "Ctrl+O 执行详情"
     } else if width >= 80 {
         "/status · /help"
     } else {
@@ -1808,44 +1889,61 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         );
     }
     let width = layout[1].width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line> = Vec::new();
-    for message in &app.messages {
-        let (label, color) = match message.role {
-            Role::User => ("●  你", accent),
-            Role::Assistant => (if msys_gbk { "*  Aster" } else { "✳  Aster" }, Color::Cyan),
-            Role::Tool => ("◇  工具", Color::Yellow),
-            Role::ToolError => ("×  工具失败", Color::Rgb(205, 65, 65)),
-            Role::Notice => ("·  信息", Color::Rgb(52, 121, 166)),
-            Role::Status => ("◇  状态", Color::Rgb(52, 121, 166)),
-            Role::Success => (
-                if msys_gbk { "+  完成" } else { "✓  完成" },
-                Color::Rgb(35, 132, 97),
-            ),
-            Role::Warning => ("!  注意", Color::Rgb(160, 101, 0)),
-            Role::Error => ("×  错误", Color::Rgb(205, 65, 65)),
-        };
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  {label}"),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )));
-        if message.role == Role::Assistant {
-            lines.extend(crate::markdown::render(&message.text, width));
-        } else {
-            for line in wrapped(&message.text, width) {
-                lines.push(Line::from(Span::styled(
-                    format!("  {line}"),
-                    match message.role {
-                        Role::Tool => Style::default().fg(muted),
-                        Role::ToolError | Role::Error => {
-                            Style::default().fg(Color::Rgb(205, 65, 65))
-                        }
-                        _ => Style::default(),
-                    },
-                )));
+    let mut lines = crate::transcript::Transcript::default();
+    let focus = app
+        .work
+        .render(&app.messages, width, &mut lines, |lines, message| {
+            if message.role == Role::User {
+                lines.push(Line::default());
+                for (n, line) in wrapped(&display_text(&message.text), width)
+                    .into_iter()
+                    .enumerate()
+                {
+                    lines.push(Line::styled(
+                        format!("{} {line}", if n == 0 { "›" } else { " " }),
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                return;
             }
-        }
-    }
+
+            let (label, color) = match message.role {
+                Role::User => unreachable!("user messages are rendered above"),
+                Role::Assistant => (if msys_gbk { "*  Aster" } else { "✳  Aster" }, Color::Cyan),
+                Role::Tool => ("◇  工具", Color::Yellow),
+                Role::ToolError => ("×  工具失败", Color::Rgb(205, 65, 65)),
+                Role::Notice => ("·  信息", Color::Rgb(52, 121, 166)),
+                Role::Status => ("◇  状态", Color::Rgb(52, 121, 166)),
+                Role::Success => (
+                    if msys_gbk { "+  完成" } else { "✓  完成" },
+                    Color::Rgb(35, 132, 97),
+                ),
+                Role::Warning => ("!  注意", Color::Rgb(160, 101, 0)),
+                Role::Error => ("×  错误", Color::Rgb(205, 65, 65)),
+            };
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("  {label}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )));
+            let display = display_text(&message.text);
+            if message.role == Role::Assistant {
+                lines.extend(crate::markdown::sections(&display, width));
+            } else {
+                for line in wrapped(&display, width) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {line}"),
+                        match message.role {
+                            Role::Tool => Style::default().fg(muted),
+                            Role::ToolError | Role::Error => {
+                                Style::default().fg(Color::Rgb(205, 65, 65))
+                            }
+                            _ => Style::default(),
+                        },
+                    )));
+                }
+            }
+        });
     if app.busy {
         let star = if msys_gbk { "*" } else { "✳" };
         let hint = if app.cancel_turn.is_some() {
@@ -1860,6 +1958,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     }
     let visible = layout[1].height as usize;
     app.scroll.update(lines.len(), visible, width);
+    if let Some(start) = app.work.anchored_start() {
+        app.scroll.offset = app.scroll.max.saturating_sub(start);
+    }
+    if let Some(row) = focus {
+        app.scroll.offset = app.scroll.max.saturating_sub(row.saturating_sub(1));
+    }
     let start = lines
         .len()
         .saturating_sub(visible)
@@ -1907,16 +2011,8 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(logo).alignment(Alignment::Center), layout[1]);
     } else {
-        frame.render_widget(
-            Paragraph::new(
-                lines
-                    .into_iter()
-                    .skip(start)
-                    .take(visible)
-                    .collect::<Vec<_>>(),
-            ),
-            layout[1],
-        );
+        app.work.viewport(layout[1], start);
+        lines.draw(layout[1], start, frame.buffer_mut());
     }
     let editor = layout[2];
     let title = if app.busy {
@@ -1978,7 +2074,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
-    if !app.help && inner.height > 0 && inner.width > 2 {
+    if app.work.selected.is_none() && !app.help && inner.height > 0 && inner.width > 2 {
         let before = &app.input[..app.cursor];
         let cursor_lines = wrapped(before, inner.width.saturating_sub(2).max(1) as usize);
         let row = cursor_lines
@@ -2055,7 +2151,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/connect            添加服务商\n/providers          查看服务商\n/models             切换模型\n/refresh-models     刷新当前或指定服务商\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(selected) = app.connect_picker {
@@ -2411,6 +2507,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -2493,6 +2590,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -2622,6 +2720,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -2660,6 +2759,12 @@ mod tests {
             .collect();
         assert!(!screen.contains("secret-api-key"));
         assert!(screen.contains("●●●"));
+    }
+
+    #[test]
+    fn powershell_controls_cannot_move_the_terminal_cursor() {
+        let text = display_text("a\r\n\tb\rprogress\x1b[2J\x08");
+        assert_eq!(text, "a\n    b\nprogress�[2J�");
     }
 
     #[test]
@@ -2717,6 +2822,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: Some(dir.clone()),
@@ -2740,10 +2846,10 @@ mod tests {
         picker.query = "不存在".into();
         assert!(picker.filtered().is_empty());
         app.receive(UiEvent::Switched(Ok((path, saved))));
-        assert_eq!(app.messages.len(), 4);
-        assert!(app.messages[3].text.contains("未完成"));
+        assert_eq!(app.messages.len(), 3);
+        assert!(app.messages[2].text.contains("未完成"));
         assert!(app.messages[1].text.contains("read"));
-        assert!(app.messages[2].text.contains("config contents"));
+        assert!(app.messages[1].text.contains("config contents"));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -2756,6 +2862,7 @@ mod tests {
             input: "你好".into(),
             cursor: "你好".len(),
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -3023,6 +3130,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -3088,6 +3196,141 @@ mod tests {
     }
 
     #[test]
+    fn work_tree_folds_intermediate_messages_and_keeps_full_command_output() {
+        let mut app = App {
+            model: "test".into(),
+            cwd: ".".into(),
+            messages: vec![],
+            input: "inspect".into(),
+            cursor: 7,
+            busy: false,
+            scroll: Default::default(),
+            work: Default::default(),
+            help: false,
+            session_dir: None,
+            session_path: None,
+            session_id: String::new(),
+            picker: None,
+            config: Config::default(),
+            provider_form: None,
+            model_picker: None,
+            slash_selected: 0,
+            connect_picker: None,
+            cancel_turn: None,
+            context_usage: None,
+            approval: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.submit(&tx).unwrap();
+        app.receive(UiEvent::Delta("intermediate".into()));
+        for (cmd, output) in [
+            (
+                "git status",
+                format!("exit code: 0\n{}TAIL", "row\n".repeat(400)),
+            ),
+            ("cargo check", "exit code: 2\nfailed".into()),
+        ] {
+            app.receive(UiEvent::ToolStart {
+                name: "bash".into(),
+                arguments: serde_json::json!({"command":cmd}).to_string(),
+            });
+            app.receive(UiEvent::ToolEnd {
+                error: false,
+                output,
+            });
+        }
+        app.receive(UiEvent::Delta("final answer".into()));
+        app.receive(UiEvent::Finished(Ok(true)));
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        let mut screen = |app: &mut App| {
+            // Compare the composed frame, including cells underneath wide glyphs.
+            terminal
+                .draw(|f| draw(f, app))
+                .unwrap()
+                .buffer
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let key = |app: &mut App, code| {
+            assert!(app.work.key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &app.messages,
+                &mut app.scroll,
+                true
+            ))
+        };
+        let first = screen(&mut app);
+        assert!(first.contains("final answer") && !first.contains("点击或 Ctrl+O"));
+        assert!(!first.contains("intermediate") && !first.contains("git status"));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        let expanded = screen(&mut app);
+        assert!(
+            expanded.contains("git status")
+                && expanded.contains("cargo check")
+                && expanded.contains("intermediate")
+        );
+        assert!(!expanded.contains("exit code"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app).contains("exit code: 0"));
+        app.scroll.down(500);
+        assert!(screen(&mut app).contains("TAIL"));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&mut app).contains("exit code: 2"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(first, screen(&mut app));
+        use crossterm::event::{MouseButton, MouseEvent};
+        let click = |app: &mut App, column, row| {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                dispatch_mouse(
+                    app,
+                    MouseEvent {
+                        column,
+                        row,
+                        kind,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                );
+            }
+        };
+        let locate = |view: &str, part: &str| {
+            view.chars()
+                .collect::<Vec<_>>()
+                .chunks(72)
+                .position(|row| row.iter().collect::<String>().contains(part))
+                .unwrap() as u16
+        };
+        let summary = locate(&first, "▸");
+        app.help = true;
+        click(&mut app, 2, summary);
+        app.help = false;
+        click(&mut app, 71, summary);
+        assert_eq!(screen(&mut app), first);
+        click(&mut app, 2, summary);
+        let command = locate(&screen(&mut app), "git status");
+        click(&mut app, 8, command);
+        let detail = screen(&mut app);
+        assert!(detail.contains("exit code: 0"));
+        assert_eq!(locate(&detail, "git status"), command);
+        app.scroll.down(500);
+        let second = locate(&screen(&mut app), "cargo check");
+        click(&mut app, 4, second);
+        assert!(screen(&mut app).contains("exit code: 2"));
+        click(&mut app, 4, second);
+        assert!(!screen(&mut app).contains("exit code: 2"));
+        app.scroll.up(500);
+        let summary = locate(&screen(&mut app), "▾");
+        click(&mut app, 6, summary);
+        assert_eq!(screen(&mut app), first);
+    }
+    #[test]
     fn displays_streamed_text_and_tool_results() {
         let mut app = App {
             model: "test".into(),
@@ -3096,6 +3339,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -3140,6 +3384,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -3180,6 +3425,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,
@@ -3235,6 +3481,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            work: Default::default(),
             scroll: ScrollState::default(),
             help: false,
             session_dir: None,

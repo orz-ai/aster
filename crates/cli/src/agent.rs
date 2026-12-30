@@ -106,6 +106,9 @@ impl Agent {
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok());
     }
+    pub fn refresh_context(&mut self) {
+        self.inner.refresh_context();
+    }
     pub fn set_ui(&mut self, sender: Sender<UiEvent>) {
         self.inner
             .set_event_handler(terminal_events(false, Some(sender)));
