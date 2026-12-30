@@ -108,7 +108,7 @@ impl Config {
         if self.providers.len() == 1 {
             return Ok(self.providers[0].id.clone());
         }
-        bail!("请先选择模型，或使用 /refresh-models 服务商名称")
+        bail!("请在 /providers 中选择服务商并按 Ctrl+R 刷新模型")
     }
     pub fn context_window(&self, selection: &Selection) -> Option<usize> {
         self.resolve(selection)

@@ -64,7 +64,7 @@ cargo build --locked -p cli --no-default-features
 cargo run --locked -p cli --
 ```
 
-使用 `/connect` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 搜索和选择模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。`/connect NAME` 可以编辑已有供应商。在 Linux、macOS 和 Windows 上，也可以在 `/connect` 中选择 **Continue with ChatGPT**，通过默认浏览器完成授权。
+使用 `/providers` 添加兼容 OpenAI Chat Completions 的供应商，再通过 `/models` 搜索和选择模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。选中已有供应商后按 Enter 编辑。在 Linux、macOS 和 Windows 上，也可以在 `/providers` 中选择 **登录 ChatGPT**，通过默认浏览器完成授权。
 
 Linux 桌面使用 `xdg-open` 或 `gio open`。通过 SSH 或无桌面 Linux 登录时，在本机按提示执行端口转发命令，替换用户名和主机名，保持隧道开启，并在三分钟内用本机浏览器打开临时链接。请勿分享该链接。
 
@@ -131,19 +131,17 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 | 命令 | 用途 |
 | --- | --- |
-| `/connect` | 添加或编辑供应商，或在 Linux、macOS 和 Windows 上登录 ChatGPT。 |
-| `/providers` | 列出供应商；`/providers delete NAME` 删除指定供应商。 |
+| `/providers` | 管理服务商。Enter 编辑或重新授权，Ctrl+R 刷新模型，Delete 后按 Y 确认删除。 |
 | `/models` | 搜索和选择模型；Ctrl+R 刷新所选服务商，Shift+D 设置默认模型。 |
 | `/settings` | 查看当前模型和默认模型。 |
 | `/status` | 查看完整模型名称和上下文用量详情。 |
 | `/sessions` 或 `/resume` | 搜索并切换会话。 |
 | `/session`、`/new`、`/help`、`/exit` | 查看当前会话、新建会话、显示帮助或退出。 |
-| `/refresh-models [服务商名称]` | 刷新指定服务商；省略名称时使用当前服务商。 |
 
 <details>
 <summary><strong>模型发现与会话存储</strong></summary>
 
-模型刷新支持 ChatGPT 授权和提供 OpenAI 兼容 `GET /models` 接口的供应商。刷新结果会合并到已有列表，不删除手动添加或先前缓存的模型，也不会改变当前模型或默认模型；自定义供应商可以通过 `/connect NAME` 编辑旧模型；ChatGPT 账号的已缓存模型不会由刷新操作删除。部分服务商没有兼容的模型列表接口，或返回的列表包含不能用于聊天的模型；获取失败时可以手动填写模型 ID。仅使用环境变量、尚未保存为服务商时，请先通过 `/connect` 添加，再使用模型选择器。
+模型刷新支持 ChatGPT 授权和提供 OpenAI 兼容 `GET /models` 接口的供应商。刷新结果会合并到已有列表，不删除手动添加或先前缓存的模型，也不会改变当前模型或默认模型；自定义供应商可以通过 `/providers` 编辑旧模型；ChatGPT 账号的已缓存模型不会由刷新操作删除。部分服务商没有兼容的模型列表接口，或返回的列表包含不能用于聊天的模型；获取失败时可以手动填写模型 ID。仅使用环境变量、尚未保存为服务商时，请先通过 `/providers` 添加，再使用模型选择器。
 
 会话保存在当前目录的 `.aster/sessions` 下。使用 `--continue` 恢复最近的会话，使用 `--session path/to/session.jsonl` 打开指定会话，或使用 `--no-session` 创建内存会话。旧版 JSON 和版本 1 JSONL 会话可以读取和继续；新版本写入的类型化记录不能由旧版 Aster 读取。
 
