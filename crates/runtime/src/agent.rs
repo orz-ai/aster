@@ -21,6 +21,11 @@ pub use domain::AgentEventHandler;
 /// A compaction threshold for unknown models, not a claim about their context limit.
 const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 
+fn should_compact(estimate: usize, window: usize) -> bool {
+    // Round 90% up to a whole token without overflowing.
+    estimate >= window - window / 10
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalPolicy {
     Ask,
@@ -521,7 +526,7 @@ impl CodingAgent {
         }
         let estimate = self.projected_context(&messages, definitions);
         let effective_window = self.known_window().unwrap_or(FALLBACK_CONTEXT_WINDOW);
-        if force || estimate >= effective_window.saturating_mul(3) / 4 {
+        if force || should_compact(estimate, effective_window) {
             // Summaries only replace complete earlier turns. Never separate a
             // tool call from its result or summarize the current turn.
             let boundaries: Vec<_> = self
@@ -1870,6 +1875,14 @@ mod tests {
         assert!(agent.last_usage.is_some());
         agent.clear();
         assert!(agent.last_usage.is_none());
+    }
+
+    #[test]
+    fn auto_compaction_starts_at_ninety_percent() {
+        assert!(!should_compact(115_199, FALLBACK_CONTEXT_WINDOW));
+        assert!(should_compact(115_200, FALLBACK_CONTEXT_WINDOW));
+        assert!(!should_compact(3686, 4096));
+        assert!(should_compact(3687, 4096));
     }
 
     #[tokio::test]
