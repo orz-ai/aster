@@ -31,6 +31,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub enum UiEvent {
     Delta(String),
     ContextUsage(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool),
+    ToolPreview(String),
     ToolStart {
         name: String,
         arguments: String,
@@ -860,10 +861,13 @@ impl App {
                 }
                 self.messages.last_mut().unwrap().text.push_str(&text);
             }
+            UiEvent::ToolPreview(text) => self.work.preview = text,
             UiEvent::ToolStart { name, arguments } => {
+                self.work.preview.clear();
                 self.messages.push(work::call(&name, &arguments))
             }
             UiEvent::ToolEnd { error, output } => {
+                self.work.preview.clear();
                 if let Some(m) = self
                     .messages
                     .iter_mut()
@@ -3223,24 +3227,6 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         app.submit(&tx).unwrap();
         app.receive(UiEvent::Delta("intermediate".into()));
-        for (cmd, output) in [
-            (
-                "git status",
-                format!("exit code: 0\n{}TAIL", "row\n".repeat(400)),
-            ),
-            ("cargo check", "exit code: 2\nfailed".into()),
-        ] {
-            app.receive(UiEvent::ToolStart {
-                name: "bash".into(),
-                arguments: serde_json::json!({"command":cmd}).to_string(),
-            });
-            app.receive(UiEvent::ToolEnd {
-                error: false,
-                output,
-            });
-        }
-        app.receive(UiEvent::Delta("final answer".into()));
-        app.receive(UiEvent::Finished(Ok(true)));
         let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
         let mut screen = |app: &mut App| {
             // Compare the composed frame, including cells underneath wide glyphs.
@@ -3253,6 +3239,31 @@ mod tests {
                 .map(|c| c.symbol())
                 .collect::<String>()
         };
+        for (cmd, output) in [
+            (
+                "git status",
+                format!("exit code: 0\n{}TAIL", "row\n".repeat(400)),
+            ),
+            ("cargo check", "exit code: 2\nfailed".into()),
+        ] {
+            app.receive(UiEvent::ToolStart {
+                name: "bash".into(),
+                arguments: serde_json::json!({"command":cmd}).to_string(),
+            });
+            app.receive(UiEvent::ToolPreview(
+                "hidden-first\nsecond\nthird\nfourth\nlatest".into(),
+            ));
+            let live = screen(&mut app);
+            assert!(live.contains("intermediate") && live.contains(cmd) && live.contains("latest"));
+            assert!(!live.contains("hidden-first"));
+            app.receive(UiEvent::ToolEnd {
+                error: false,
+                output,
+            });
+        }
+        assert!(screen(&mut app).contains("exit code: 2"));
+        app.receive(UiEvent::Delta("final answer".into()));
+        app.receive(UiEvent::Finished(Ok(true)));
         let key = |app: &mut App, code| {
             assert!(app.work.key(
                 KeyEvent::new(code, KeyModifiers::NONE),

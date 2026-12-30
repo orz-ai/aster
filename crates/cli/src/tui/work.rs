@@ -7,6 +7,8 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Work {
+    pub preview: String,
+    pinned: bool,
     running: Option<(usize, Instant)>,
     times: HashMap<usize, (Duration, &'static str)>,
     open: HashSet<usize>,
@@ -86,6 +88,9 @@ impl Work {
         self.anchor.take()
     }
     fn toggle(&mut self, id: usize) {
+        if self.running.is_some_and(|(user, _)| id == user) {
+            self.pinned = !self.open.contains(&id);
+        }
         if !self.open.insert(id) {
             self.open.remove(&id);
         }
@@ -112,9 +117,18 @@ impl Work {
     pub fn begin(&mut self, user: usize) {
         self.selected = None;
         self.running = Some((user, Instant::now()));
+        self.open.insert(user);
+        self.pinned = false;
     }
     pub fn finish(&mut self, result: &Result<bool, String>) {
         if let Some((user, start)) = self.running.take() {
+            self.preview.clear();
+            if !self.pinned
+                && !self.open.iter().any(|&index| index > user)
+                && !self.selected.is_some_and(|i| i >= user)
+            {
+                self.open.remove(&user);
+            }
             self.times.insert(
                 user,
                 (
@@ -295,7 +309,9 @@ impl Work {
                     if expanded {
                         let (label, output) = m.text.split_once('\n').unwrap_or((
                             &m.text,
-                            if active.is_some() {
+                            if active.is_some() && !self.preview.is_empty() {
+                                &self.preview
+                            } else if active.is_some() {
                                 "执行中…"
                             } else {
                                 "结果未知"
@@ -303,16 +319,37 @@ impl Work {
                         ));
                         let error = m.role == Role::ToolError;
                         node(i, "    ", label, error, lines);
-                        if self.open.contains(&i) {
-                            for (text, color) in [(label, Color::Cyan), (output, Color::Reset)] {
-                                for row in
-                                    wrapped(&display_text(text), width.saturating_sub(5).max(1))
-                                {
+                        let full = self.open.contains(&i);
+                        if full || (active.is_some() && i == g.last) {
+                            let columns = width.saturating_sub(5).max(1);
+                            if full && label.width() + 6 > width + 2 {
+                                for row in wrapped(&display_text(label), columns) {
                                     lines.push(Line::styled(
                                         format!("       {row}"),
-                                        Style::default().fg(color),
+                                        Style::default().fg(Color::Cyan),
                                     ));
                                 }
+                            }
+                            let text = display_text(output);
+                            let rows = wrapped(text.trim_end_matches('\n'), columns);
+                            let skip = if full {
+                                0
+                            } else {
+                                rows.len().saturating_sub(4)
+                            };
+                            let color = if error {
+                                Color::Red
+                            } else if full {
+                                Color::Reset
+                            } else {
+                                Color::Rgb(140, 152, 163)
+                            };
+                            for (n, row) in rows.into_iter().skip(skip).enumerate() {
+                                let prefix = if n == 0 && skip > 0 { "…" } else { "│" };
+                                lines.push(Line::styled(
+                                    format!("     {prefix} {row}"),
+                                    Style::default().fg(color),
+                                ));
                             }
                         }
                     }

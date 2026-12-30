@@ -56,6 +56,7 @@ pub struct CodingAgent {
     session_path: Option<PathBuf>,
     selected_tools: Vec<String>,
     on_event: AgentEventHandler,
+    tool_preview: Option<OutputHandler>,
     approval_policy: ApprovalPolicy,
     approval_handler: Option<ApprovalHandler>,
     history: crate::file_access::History,
@@ -87,6 +88,7 @@ impl CodingAgent {
             session_path,
             selected_tools,
             on_event: Arc::new(|_| {}),
+            tool_preview: None,
             approval_policy: ApprovalPolicy::Ask,
             approval_handler: None,
             history: Default::default(),
@@ -100,6 +102,9 @@ impl CodingAgent {
         }
     }
 
+    pub fn set_tool_preview(&mut self, preview: OutputHandler) {
+        self.tool_preview = Some(preview);
+    }
     pub fn set_event_handler(&mut self, on_event: AgentEventHandler) {
         self.on_event = on_event;
     }
@@ -822,6 +827,7 @@ impl CodingAgent {
                                         name,
                                         &args,
                                         cancel,
+                                        self.tool_preview.as_ref(),
                                     )
                                     .await
                                 };
