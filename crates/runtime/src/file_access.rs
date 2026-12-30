@@ -1,5 +1,6 @@
 //! Directory-scoped access for the built-in file tools. Shell commands are separate.
 mod rules;
+mod search;
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, OpenOptions};
 use rules::Rules;
@@ -74,7 +75,7 @@ impl FileAccess {
         })
     }
 
-    fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {
+    fn absolute(cwd: &Path, path: &str) -> Result<PathBuf> {
         let input = Path::new(path);
         if input.as_os_str().is_empty()
             || input
@@ -98,6 +99,19 @@ impl FileAccess {
                 .context("cannot resolve session working directory")?
                 .join(input)
         };
+        Ok(absolute.components().collect())
+    }
+
+    fn context_root(&self, absolute: &Path) -> Result<&Root> {
+        self.read
+            .iter()
+            .filter(|r| absolute.starts_with(&r.path))
+            .min_by_key(|r| r.path.components().count())
+            .context("outside allowed read directories (configure --read-dir)")
+    }
+
+    fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {
+        let absolute = Self::absolute(cwd, path)?;
         let select = |roots: &[Root]| {
             roots
                 .iter()
@@ -122,12 +136,7 @@ impl FileAccess {
             None
         };
         if read {
-            let r = self
-                .read
-                .iter()
-                .filter(|r| absolute.starts_with(&r.path))
-                .min_by_key(|r| r.path.components().count())
-                .context("outside read scope")?;
+            let r = self.context_root(&absolute)?;
             Rules::check(r, absolute.strip_prefix(&r.path)?, false)?;
         }
         // For edit, anchor both reading and writing to the narrower of the two grants.

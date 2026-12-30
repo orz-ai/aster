@@ -15,6 +15,10 @@ pub(crate) fn shell_description() -> &'static str {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        definition("glob","Find files by glob relative to path (default .). Use **/*.rs for recursive paths. Continue with next_offset as offset.",
+        json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["pattern"],"additionalProperties":false})),
+        definition("grep","Search UTF-8 files for a Rust regex, optionally filtered by glob. Returns paths and 1-based lines. Continue with next_offset as offset.",
+        json!({"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["pattern"],"additionalProperties":false})),
         definition(
             "read",
             "Read a UTF-8 file from the working directory.",
@@ -122,6 +126,12 @@ async fn execute_with_timeout(
         bail!("Tool was not executed because the response was stopped.");
     }
     match name {
+        "glob" | "grep" => {
+            let (access, cwd, args, rx) =
+                (access.clone(), cwd.to_owned(), args.clone(), cancel.clone());
+            let grep = name == "grep";
+            tokio::task::spawn_blocking(move || access.search(&cwd, grep, &args, &rx)).await?
+        }
         "delete" => access
             .plan(cwd, name, args)?
             .context("missing deletion")?

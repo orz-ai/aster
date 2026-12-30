@@ -19,6 +19,8 @@ tracing.workspace = true
 uuid.workspace = true
 similar = "2"
 ignore = "0.4"
+globset = "0.4"
+regex = "1"
 
 
 [target.'cfg(unix)'.dependencies]
