@@ -207,7 +207,8 @@ fn run_agent(cli: Cli) -> Result<()> {
     }
     for part in cli.prompt {
         if let Some(path) = part.strip_prefix('@') {
-            let content = std::fs::read_to_string(path)
+            let content = access
+                .read(&cwd, path)
                 .map_err(|error| anyhow::anyhow!("read {path}: {error}"))?;
             parts.push(format!("File: {path}\n{content}"));
         } else {

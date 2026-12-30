@@ -117,7 +117,9 @@ The built-in `read`, `write`, and `edit` tools default to the directory where As
 cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./src
 ```
 
-Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools and project instructions read by the agent; they do not constrain explicitly supplied `@path` input, session storage, or approved shell commands. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
+**Context exclusions**. From the outermost allowed read root, Aster applies defaults, then each directory’s `.gitignore` and `.asterignore` in that order. Git-style patterns closer to the file win. Use `!.env.example` to include a sample. Re-include excluded parent directories first. Defaults skip `.env`, `.env.*`, `.git/`, `.aster/`, `node_modules/`, `target/`, `dist/`, `build/`, `.venv/` and `__pycache__/`. Ignored reads report the rule, including explicit references. Negation cannot grant access. File reads reject symbolic links.
+
+Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools, project instructions and explicit CLI `@path` input. Session storage and approved shell commands are separate. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
 
 </details>
 
