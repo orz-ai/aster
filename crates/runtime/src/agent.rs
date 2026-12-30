@@ -1175,6 +1175,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_approval_covers_entire_batch() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir)?;
+        for path in ["a", "b"] {
+            std::fs::write(dir.join(path), "old\n")?;
+        }
+        let args = serde_json::json!({"files":[{"path":"a","patch":"@@ -1 +1 @@\n-old\n+new\n"},{"path":"b","patch":"@@ -1 +1 @@\n-old\n+new\n"}]});
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(
+                (0..2)
+                    .map(|i| approval_call(i, "apply_patch", args.clone()))
+                    .collect(),
+            ),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["apply_patch".into()],
+        );
+        agent.turn("deny").await?;
+        for path in ["a", "b"] {
+            assert_eq!(std::fs::read_to_string(dir.join(path))?, "old\n");
+        }
+        agent.set_approval_handler(Arc::new(|r| {
+            assert_eq!(r.preview.unwrap().matches("+new").count(), 2);
+            Box::pin(async { ApprovalDecision::AllowOnce })
+        }));
+        agent.turn("approve").await?;
+        for path in ["a", "b"] {
+            assert_eq!(std::fs::read_to_string(dir.join(path))?, "new\n");
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn approval_is_exact_and_reset_with_a_new_session() {
         let dir = std::env::temp_dir().join(format!("aster-approval-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

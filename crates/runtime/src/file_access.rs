@@ -1,4 +1,5 @@
 //! Directory-scoped access for the built-in file tools. Shell commands are separate.
+mod patch;
 mod rules;
 mod search;
 use anyhow::{bail, Context, Result};
@@ -311,13 +312,8 @@ impl Change {
 }
 
 impl FileAccess {
-    pub(crate) fn plan(
-        &self,
-        cwd: &Path,
-        name: &str,
-        args: &serde_json::Value,
-    ) -> Result<Option<Change>> {
-        if !matches!(name, "write" | "edit" | "delete") {
+    fn single(&self, cwd: &Path, name: &str, args: &serde_json::Value) -> Result<Option<Change>> {
+        if !matches!(name, "write" | "edit" | "delete" | "apply_patch") {
             return Ok(None);
         }
         let field = |key: &str| {
@@ -345,6 +341,11 @@ impl FileAccess {
             Err(e) => return Err(e.into()),
         };
         let after = match name {
+            "apply_patch" => Some(patch::patched(
+                before.as_deref().unwrap(),
+                path,
+                field("patch")?,
+            )?),
             "delete" => None,
             "write" => Some(field("content")?.to_owned()),
             _ => {
@@ -380,7 +381,7 @@ impl History {
         self.new_turn = true;
     }
 
-    pub fn record(&mut self, mut change: Change) {
+    fn record_one(&mut self, mut change: Change) {
         if change.before == change.after {
             return;
         }

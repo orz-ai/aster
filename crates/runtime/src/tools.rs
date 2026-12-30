@@ -34,6 +34,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Delete one regular UTF-8 file.",
             json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
         ),
+        definition("apply_patch","Apply exact unified diff hunks to 1-32 existing UTF-8 files in one approval. One entry per path. Use @@ -start,count +start,count @@ with original line numbers, context and +/- lines. Include unchanged context for insertions. No creation, deletion or renaming.",
+        json!({"type":"object","properties":{"files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"path":{"type":"string"},"patch":{"type":"string"}},"required":["path","patch"],"additionalProperties":false}}},"required":["files"],"additionalProperties":false})),
         definition(
             "edit",
             "Replace one exact, unique occurrence of old_text with new_text in a UTF-8 file.",
@@ -132,9 +134,9 @@ async fn execute_with_timeout(
             let grep = name == "grep";
             tokio::task::spawn_blocking(move || access.search(&cwd, grep, &args, &rx)).await?
         }
-        "delete" => access
+        "delete" | "apply_patch" => access
             .plan(cwd, name, args)?
-            .context("missing deletion")?
+            .context("missing file change")?
             .apply(),
         "read" => access.read(cwd, string(args, "path")?),
         "write" => {

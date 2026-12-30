@@ -218,7 +218,9 @@ Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in
 
 ### File review
 
-Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.
+`apply_patch` accepts `{"files":[{"path":"src/a.rs","patch":"@@ -1 +1 @@\n-old\n+new\n"}]}`. Provide one unified diff per existing UTF-8 file (up to 32 files), with exact old lines and context for insertions. The batch shares a preview and approval. All baselines are checked before writing. A write failure triggers reverse rollback and reports any incomplete recovery. This is not crash-atomic. Use `/undo` to revert the turn.
+
+Review the diff with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.
 
 ### Undo
 
