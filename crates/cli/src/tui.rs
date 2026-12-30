@@ -211,7 +211,8 @@ struct App {
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
     busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
     scroll: ScrollState,    // 消息区的滚动位置
-    help: bool,             // 是否显示帮助面板/快捷键提示
+    status_scroll: Option<usize>,
+    help: bool, // 是否显示帮助面板/快捷键提示
     session_dir: Option<PathBuf>,
     session_path: Option<PathBuf>,
     session_id: String,
@@ -258,8 +259,54 @@ impl ScrollState {
 }
 
 impl App {
+    fn status_details(&self) -> String {
+        let mut details = format!("模型  {}", self.model);
+        let Some((used, window, fallback, billing, compacted)) = self.context_usage else {
+            return format!("{details}\n\n尚无用量记录");
+        };
+        let limit = window.filter(|&n| n > 0).map_or_else(
+            || "窗口未知".into(),
+            |n| format!("/ {n} token（{:.1}%）", used as f64 * 100.0 / n as f64),
+        );
+        let source = if fallback {
+            "默认窗口"
+        } else {
+            "配置或已记录的模型窗口"
+        };
+        let state = if compacted { " · 已压缩" } else { "" };
+        details.push_str(&format!(
+            "\n上下文  约 {used} {limit}{state}\n{source} · 90% 自动压缩"
+        ));
+        for (label, t) in [
+            ("最近请求", billing.last),
+            ("本轮", billing.turn),
+            ("会话累计", billing.session),
+        ] {
+            details.push_str("\n\n");
+            details.push_str(&format_totals(label, t));
+        }
+        details
+    }
+
+    fn status_key(&mut self, key: KeyCode) {
+        let Some(offset) = &mut self.status_scroll else {
+            return;
+        };
+        match key {
+            KeyCode::Esc | KeyCode::Enter => self.status_scroll = None,
+            KeyCode::Up => *offset = offset.saturating_sub(1),
+            KeyCode::Down => *offset = offset.saturating_add(1),
+            KeyCode::PageUp => *offset = offset.saturating_sub(5),
+            KeyCode::PageDown => *offset = offset.saturating_add(5),
+            KeyCode::Home => *offset = 0,
+            KeyCode::End => *offset = usize::MAX,
+            _ => {}
+        }
+    }
+
     fn modal_open(&self) -> bool {
         self.approval.is_some()
+            || self.status_scroll.is_some()
             || self.help
             || self.picker.is_some()
             || self.provider_form.is_some()
@@ -287,6 +334,7 @@ impl App {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: agent.session_dir().map(|p| p.to_owned()),
             session_path: agent.session_path().map(|p| p.to_owned()),
@@ -513,6 +561,10 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if prompt == "/status" {
+            self.status_scroll = Some(0);
+            return Ok(false);
+        }
         self.scroll.offset = 0;
         if prompt == "/help" {
             self.help = true;
@@ -541,41 +593,6 @@ impl App {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "尚未保存".into())
-            ));
-        } else if prompt == "/status" {
-            let context = match self.context_usage {
-                Some((used, window, fallback, billing, compacted)) => {
-                    let window = window.filter(|n| *n > 0).map_or_else(
-                        || "未知".into(),
-                        |n| {
-                            format!(
-                                "{n} token · 占用 {:.1}% · 90% 自动压缩",
-                                used as f64 * 100.0 / n as f64
-                            )
-                        },
-                    );
-                    let label = if fallback {
-                        "保守压缩阈值，并非模型实际窗口"
-                    } else {
-                        "配置、供应商或本会话保存的窗口"
-                    };
-                    let usage = [
-                        ("最近请求", billing.last),
-                        ("本轮", billing.turn),
-                        ("会话累计", billing.session),
-                    ]
-                    .map(|(label, totals)| format_totals(label, totals))
-                    .join("\n");
-                    format!(
-                        "当前上下文: 约 {used} token{}\n窗口: {window}（{label}）\n{usage}",
-                        if compacted { "（已压缩）" } else { "" }
-                    )
-                }
-                None => "上下文: 尚未统计，发送消息后更新".into(),
-            };
-            self.status(format!(
-                "当前模型: {}\n{}\n快捷键: Enter 发送 · Ctrl+J 换行 · Esc 停止 · /help 帮助",
-                self.model, context
             ));
         } else if prompt == "/connect" {
             self.connect_picker = Some(0);
@@ -1260,18 +1277,18 @@ pub fn interactive(
         app.cursor = app.input.len();
         app.submit(&command_tx)?;
     }
-    let mut approval_visible = false;
+    let mut dialog_visible = false;
     loop {
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
         // Invalidate stale terminal cells at the edges of wide glyphs on dismissal.
-        let dismissed = approval_visible && app.approval.is_none();
+        let dismissed = dialog_visible && app.approval.is_none() && app.status_scroll.is_none();
         if dismissed {
             screen.terminal.clear()?;
         }
-        approval_visible = app.approval.is_some();
+        dialog_visible = app.approval.is_some() || app.status_scroll.is_some();
         screen
             .terminal
             .backend_mut()
@@ -1283,7 +1300,7 @@ pub fn interactive(
             continue;
         }
         match event::read()? {
-            Event::Paste(_) if app.approval.is_some() => {}
+            Event::Paste(_) if app.approval.is_some() || app.status_scroll.is_some() => {}
             Event::Paste(text) => {
                 if let Some(form) = &mut app.provider_form {
                     form.fields[form.field].push_str(&text.replace(['\r', '\n'], ""));
@@ -1363,6 +1380,10 @@ pub fn interactive(
                             }
                         }
                     }
+                    continue;
+                }
+                if app.status_scroll.is_some() {
+                    app.status_key(key.code);
                     continue;
                 }
                 if app.help {
@@ -1661,6 +1682,14 @@ fn is_newline_key(key: KeyEvent) -> bool {
 }
 
 fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if let Some(offset) = &mut app.status_scroll {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => *offset = offset.saturating_sub(3),
+            MouseEventKind::ScrollDown => *offset = offset.saturating_add(3),
+            _ => {}
+        }
+        return;
+    }
     if app.modal_open() {
         return;
     }
@@ -1727,6 +1756,12 @@ fn format_totals(label: &str, t: domain::Totals) -> String {
     }
     let count = |n: Option<u64>| n.map_or_else(|| "未知".into(), |n| n.to_string());
     let total = t.input.zip(t.output).and_then(|(i, o)| i.checked_add(o));
+    let rate = match (t.cached, t.input) {
+        (Some(hit), Some(input)) if input > 0 && hit <= input => {
+            format!("{:.1}%", hit as f64 * 100.0 / input as f64)
+        }
+        _ => "未知".to_owned(),
+    };
     let cost = match t.nano_usd {
         None => "未知".to_owned(),
         Some(n) => {
@@ -1743,12 +1778,12 @@ fn format_totals(label: &str, t: domain::Totals) -> String {
         }
     };
     format!(
-        "{label} · {} 次 · 输入 {}（含缓存命中 {}） · 输出 {} · 合计 {} · 费用 {cost}",
+        "{label} · {} 次请求\n输入 {} · 输出 {} · 合计 {}\n缓存命中 {} · 命中率 {rate} · 费用 {cost}",
         t.requests,
         count(t.input),
-        count(t.cached),
         count(t.output),
-        count(total)
+        count(total),
+        count(t.cached)
     )
 }
 
@@ -1800,19 +1835,18 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         );
     }
     let context = match app.context_usage {
-        Some((used, window, fallback, _, _)) => {
+        Some((used, window, _, _, _)) => {
             let limit = window
                 .filter(|&n| n > 0)
                 .map(|n| {
                     format!(
-                        "/{} ({}{:.0}%)",
+                        "/{} ({:.0}%)",
                         compact_tokens(n),
-                        if fallback { "本地预算 " } else { "" },
                         used as f64 * 100.0 / n as f64
                     )
                 })
                 .unwrap_or_default();
-            format!("~{}{limit}", compact_tokens(used))
+            format!("{}{limit}", compact_tokens(used))
         }
         None => "--".into(),
     };
@@ -2115,7 +2149,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
-    if app.work.selected.is_none() && !app.help && inner.height > 0 && inner.width > 2 {
+    if app.work.selected.is_none()
+        && app.status_scroll.is_none()
+        && !app.help
+        && inner.height > 0
+        && inner.width > 2
+    {
         let before = &app.input[..app.cursor];
         let cursor_lines = wrapped(before, inner.width.saturating_sub(2).max(1) as usize);
         let row = cursor_lines
@@ -2139,6 +2178,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         && app.model_picker.is_none()
         && app.provider_form.is_none()
         && app.connect_picker.is_none()
+        && app.status_scroll.is_none()
         && !app.help
     {
         let matches = app.slash_matches();
@@ -2188,6 +2228,48 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                 popup,
             );
         }
+    }
+    if let Some(offset) = app.status_scroll {
+        let popup = centered(78, 22, area);
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(" 会话状态 ")
+            .title_bottom(" ↑↓ 滚动 · Esc 关闭 ")
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg))
+            .padding(ratatui::widgets::Padding::horizontal(1));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let details = app.status_details();
+        let mut rows = Vec::new();
+        for section in details.split("\n\n") {
+            if !rows.is_empty() {
+                rows.push(Line::default());
+            }
+            for (i, line) in wrapped(section, inner.width as usize)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(if i == 0 {
+                    Line::styled(
+                        line,
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Line::from(line)
+                });
+            }
+        }
+        let offset = offset.min(rows.len().saturating_sub(inner.height as usize));
+        app.status_scroll = Some(offset);
+        frame.render_widget(
+            Paragraph::new(rows)
+                .scroll((offset as u16, 0))
+                .style(Style::default().bg(popup_bg).fg(popup_fg)),
+            inner,
+        );
     }
     if app.help {
         let area = centered(60, 17, area);
@@ -2550,6 +2632,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2622,6 +2705,25 @@ mod tests {
     }
 
     #[test]
+    fn cache_rate_uses_reported_input_and_distinguishes_missing_counts() {
+        for (input, cached, expected) in [
+            (98684, Some(97984), "99.3%"),
+            (1133877, Some(1052416), "92.8%"),
+            (100, Some(0), "0.0%"),
+            (0, Some(0), "未知"),
+            (100, None, "未知"),
+        ] {
+            let t = domain::Totals {
+                requests: 1,
+                input: Some(input),
+                cached,
+                ..Default::default()
+            };
+            assert!(format_totals("本轮", t).contains(&format!("命中率 {expected}")));
+        }
+    }
+
+    #[test]
     fn footer_adapts_to_width_and_status_preserves_full_details() {
         let model = "ChatGPT (example) / 模型👩‍💻-very-long-name-for-testing";
         let mut app = App {
@@ -2633,6 +2735,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2679,11 +2782,11 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k/128k (本地预算 10%) · "));
+        assert!(wide.contains("上下文 12k/128k (10%) · "));
         app.context_usage.as_mut().unwrap().2 = false;
         assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
             .to_string()
-            .contains("~12k/128k (10%) · "));
+            .contains("上下文 12k/128k (10%) · "));
         app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
         assert!(!wide.contains("/status"));
@@ -2703,16 +2806,36 @@ mod tests {
         app.busy = false;
         app.cancel_turn = None;
         let (sender, _receiver) = mpsc::channel();
+        let before = app.messages.len();
         app.input = "/status".into();
         app.submit(&sender).unwrap();
-        assert!(matches!(app.messages.last().unwrap().role, Role::Status));
-        let details = &app.messages.last().unwrap().text;
+        assert!(app.modal_open());
+        assert_eq!(app.messages.len(), before);
+        let details = app.status_details();
+        for (width, height) in [(100, 30), (32, 10)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert!(terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|c| c.symbol() == "状"));
+            app.status_key(KeyCode::End);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if width == 32 {
+                assert!(app.status_scroll.unwrap() > 0);
+            }
+            app.status_key(KeyCode::Home);
+        }
+        app.status_key(KeyCode::Esc);
+        assert!(!app.modal_open());
         assert!(details.contains(model));
         assert!(details.contains("12345"));
         assert!(details.contains("128000"));
-        assert!(details.contains("保守压缩阈值"));
+        assert!(details.contains("默认窗口"));
         assert!(details.contains("4567"));
-        assert!(details.contains("含缓存命中 123"));
+        assert!(details.contains("缓存命中 123 · 命中率 2.7%"));
         assert!(details.contains("合计 5457"));
         assert!(details.contains("费用 未知"));
         assert!(details.contains("890"));
@@ -2794,6 +2917,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -2896,6 +3020,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: Some(dir.clone()),
             session_path: None,
@@ -2936,6 +3061,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3204,6 +3330,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3278,6 +3405,7 @@ mod tests {
             busy: false,
             scroll: Default::default(),
             work: Default::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3420,6 +3548,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3465,6 +3594,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3506,6 +3636,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
@@ -3562,6 +3693,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            status_scroll: None,
             help: false,
             session_dir: None,
             session_path: None,
