@@ -1,3 +1,4 @@
+mod pricing;
 mod responses;
 mod retry;
 mod streaming;
@@ -110,9 +111,12 @@ impl ModelProvider for OpenAiProvider {
             request.bearer_auth(&self.api_key)
         };
         let response = retry::send_chat(request, &body, &self.usage_unsupported).await?;
-        let (message, streamed, usage) = streaming::read_message(response, &on_output)
+        let (message, streamed, mut usage) = streaming::read_message(response, &on_output)
             .await
             .map_err(retry::stream_error)?;
+        if let Some(u) = usage.as_mut() {
+            pricing::price(u, &self.base_url, &self.model);
+        }
         Ok(ModelResponse {
             output: parse_assistant(&Value::Object(message)).map_err(|error| {
                 BackendError::Request(format!("invalid model response: {error:#}"))

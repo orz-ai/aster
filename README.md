@@ -64,7 +64,7 @@ Start Aster in an interactive terminal:
 cargo run --locked -p cli --
 ```
 
-Use `/connect` to add an OpenAI Chat Completions-compatible provider, then use `/models` to search and select a model. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. `/connect NAME` edits an existing provider. On Linux, macOS and Windows, choose **Continue with ChatGPT** in `/connect` to sign in using your default browser.
+Use `/providers` to add an OpenAI Chat Completions-compatible provider, then open `/models` to choose a provider and search its models. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. Press Enter on an existing provider to edit it. On Linux, macOS and Windows, choose **登录 ChatGPT** (Sign in with ChatGPT) in `/providers` to sign in using your default browser.
 
 Linux desktops use `xdg-open` or `gio open`. For SSH or headless Linux, forward the displayed port to the same local port using the SSH command shown in Aster. Replace the user and host, keep the tunnel running, and open the temporary link locally within three minutes. Do not share the link.
 
@@ -129,19 +129,17 @@ The footer adapts to terminal width. Counts are compact estimates; use `/status`
 
 | Command | Purpose |
 | --- | --- |
-| `/connect` | Add or edit a provider, or sign in with ChatGPT on Linux, macOS and Windows. |
-| `/providers` | List providers; `/providers delete NAME` removes one. |
-| `/models` | Search and select a model; Ctrl+R refreshes its provider and Shift+D sets the default. |
+| `/providers` | Manage providers. Enter edits or reauthorizes, Ctrl+R refreshes models, and Delete followed by Y confirms removal. |
+| `/models` | Choose a provider, then a model. Esc goes back, Ctrl+R refreshes that provider’s models and Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
 | `/status` | Show the full model name and context usage details. |
 | `/sessions` or `/resume` | Search and switch sessions. |
 | `/session`, `/new`, `/help`, `/exit` | Inspect the current session, start a new one, show help, or exit. |
-| `/refresh-models [provider]` | Refresh the named provider, or the current provider when omitted. |
 
 <details>
 <summary><strong>Model discovery and session storage</strong></summary>
 
-Model discovery supports ChatGPT authorization and providers exposing an OpenAI-compatible `GET /models` endpoint. Results are merged with the existing list; manual and previously cached models, the current model, and the default are preserved. For custom providers, remove old models by editing the provider with `/connect NAME`; refreshing a ChatGPT account does not delete cached models. Some providers do not expose a compatible listing endpoint or may list models that cannot be used for chat; enter model IDs manually if discovery fails. When using environment variables without a saved provider, first add the provider through `/connect` to use the picker.
+Model discovery supports ChatGPT authorization and providers exposing an OpenAI-compatible `GET /models` endpoint. Results are merged with the existing list; manual and previously cached models, the current model, and the default are preserved. For custom providers, remove old models by editing the provider with `/providers`; refreshing a ChatGPT account does not delete cached models. Some providers do not expose a compatible listing endpoint or may list models that cannot be used for chat; enter model IDs manually if discovery fails. When using environment variables without a saved provider, first add the provider through `/providers` to use the picker.
 
 Sessions are saved under `.aster/sessions` in the current directory. Use `--continue` to resume the latest session, `--session path/to/session.jsonl` to open a specific session, or `--no-session` for an in-memory session. Older JSON and version 1 JSONL sessions can be read and continued; new typed records are not readable by older Aster versions.
 
@@ -165,7 +163,17 @@ Model requests distinguish authentication failures, rate limits, timeouts, conne
 
 The footer estimates the current context. Use `/status` to see the latest recorded provider input and output counts. Aster saves them with the reply and estimates only subsequent messages. Reopening a session restores this baseline if the model, request history, system prompt and tools still match. Older logs without usage use a local estimate of the active context, including any summary. These estimates are unsuitable for billing. Streaming Chat Completions request usage by default. If the endpoint explicitly rejects the option, Aster retries without it. Set `ASTER_REQUEST_USAGE=0` to disable it.
 
-Aster uses the context window supplied by model metadata when available. `--context-window 128000` overrides it. Each turn saves the known window for that provider and model. If neither source nor the session provides a window, Aster uses 128,000 tokens as a **conservative compaction threshold**, shown in `/status`. The footer labels this percentage as a local budget, which can exceed 100%. The configured or fallback threshold triggers compaction at 90% of its value. A model with a smaller actual window may still reject a request before that point.
+**Usage and cost** · `/status` shows the last request, current turn and session totals across models. Each completed model response counts once, including tool loops and summaries. Cache hits are part of input. If a value is missing, its cumulative total is unknown. Older logs may lack summary usage. Cancelled or failed requests may still appear on your invoice.
+
+Aster prefers `usage.cost_usd` or `usage.cost` with USD currency. Otherwise Chat Completions estimates cost using exact endpoint and model matches in `ASTER_PRICES`, then a [flat-rate snapshot](crates/backends/src/prices.json) from [models.dev](https://models.dev/). Rates may change. No price is inferred for subscriptions or unlisted proxies. Estimates use reported tokens only and are saved with the request.
+
+Set USD per million tokens using the base URL without a trailing slash. Omit `cache_read` only for uniform input pricing. A separate cache price requires a reported hit count.
+
+```sh
+export ASTER_PRICES='{"https://example.com/v1":{"my-model":{"input":2,"output":8,"cache_read":0.5}}}'
+```
+
+Aster uses the context window supplied by model metadata when available. `--context-window 128000` overrides it. Each turn saves the known window for that provider and model. If neither source nor the session provides a window, Aster uses 128,000 tokens as a **conservative compaction threshold**, shown in `/status`. The footer shows usage, window and percentage. The `/status` dialog shows the window source and cache hit rate (cached input divided by total input). Scroll with the mouse wheel or arrow keys and close with Esc or Enter. The configured or fallback threshold triggers compaction at 90% of its value. A model with a smaller actual window may still reject a request before that point.
 
 If a provider returns a recognized structured context-window overflow error before streaming output, Aster attempts to summarize older complete turns and retries once. If there are no eligible turns, summarization fails, or the provider uses an unrecognized error format, the request fails and the full session remains available. Compaction preserves the first user message and the current turn, retaining the preceding turn when space permits. Long histories and oversized saved summaries are processed in chunks that may require multiple requests. If a generated summary still exceeds its budget, Aster keeps both ends and marks the omission. Some details may be lost. The original history remains in the session log. When the provider/model has a stable identity, Aster stores a derived summary in that same log and reuses it only after verifying the model identity and original history; a mismatch triggers new compaction when needed. New session logs and logs receiving a summary are made private on Unix. An oversized current turn cannot be compacted away and may need to be shortened. Model windows obtained from the ChatGPT model list are stored per model; for other providers, set the override to the documented limit.
 

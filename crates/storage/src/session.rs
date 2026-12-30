@@ -46,6 +46,8 @@ pub struct UsageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
+    pub billing: domain::Billing,
+    #[serde(default)]
     pub windows: std::collections::BTreeMap<String, usize>,
     #[serde(default)]
     pub usage: Option<UsageSnapshot>,
@@ -69,6 +71,7 @@ impl Session {
             cwd,
             messages: Vec::new(),
             stops: Vec::new(),
+            billing: Default::default(),
             windows: Default::default(),
             usage: None,
             undone: Vec::new(),
@@ -96,6 +99,7 @@ impl Session {
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
+                billing: Default::default(),
                 windows: Default::default(),
                 usage: None,
                 undone: Vec::new(),
@@ -120,6 +124,7 @@ impl Session {
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
             stops: Vec::new(),
+            billing: Default::default(),
             windows: Default::default(),
             usage: None,
             undone: Vec::new(),
@@ -130,6 +135,9 @@ impl Session {
         for line in lines {
             let record: Value = serde_json::from_slice(line)
                 .with_context(|| format!("parse session {}", path.display()))?;
+            if record["type"] == "billing" {
+                session.billing = serde_json::from_value(record["billing"].clone())?;
+            }
             if record["type"] == "delta" {
                 draft.push_str(record["text"].as_str().context("invalid stream delta")?);
             }
@@ -160,6 +168,19 @@ impl Session {
                     session.recover_draft(&mut draft);
                 }
                 draft.clear();
+                match &message {
+                    Message::User { .. } => session.billing.begin_turn(),
+                    Message::Assistant { .. } => {
+                        if let Some(billing) = record.get("billing").filter(|b| !b.is_null()) {
+                            session.billing = serde_json::from_value(billing.clone())?;
+                        } else {
+                            session.billing.record(
+                                serde_json::from_value(record["usage"]["usage"].clone()).ok(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 session.messages.push(message);
                 if let Ok(snapshot) =
                     serde_json::from_value::<UsageSnapshot>(record["usage"].clone())
@@ -186,6 +207,9 @@ impl Session {
                 session.context_summary = serde_json::from_value(record["summary"].clone()).ok();
             }
             if record["type"] == "model_selection" {
+                if session.model_selection.as_ref() != record.get("selection") {
+                    session.billing.begin_turn();
+                }
                 session.model_selection = record.get("selection").cloned();
             }
         }
@@ -272,16 +296,20 @@ impl Session {
                 &json!({"type":"model_selection", "selection":selection}),
             )?;
         }
+        if self.billing.session.requests > 0 {
+            write_record(&mut file, &json!({"type":"billing","billing":self.billing}))?;
+        }
         Ok(())
     }
 
     pub fn append(path: &Path, message: &Message) -> Result<()> {
-        Self::append_with_usage(path, message, None)
+        Self::append_with_usage(path, message, None, None)
     }
     pub fn append_with_usage(
         path: &Path,
         message: &Message,
         usage: Option<&UsageSnapshot>,
+        billing: Option<&domain::Billing>,
     ) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -289,8 +317,13 @@ impl Session {
             .with_context(|| format!("append session {}", path.display()))?;
         write_record(
             &mut file,
-            &json!({"type":"typed_message", "message":message,"usage":usage}),
+            &json!({"type":"typed_message", "message":message,"usage":usage,"billing":billing}),
         )
+    }
+
+    pub fn append_billing(path: &Path, billing: &domain::Billing) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(&mut file, &json!({"type":"billing","billing":billing}))
     }
 
     pub fn append_undo(path: &Path, start: usize) -> Result<()> {

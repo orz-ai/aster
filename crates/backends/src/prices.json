@@ -1,0 +1,55 @@
+{
+  "https://api.deepseek.com": {
+    "deepseek-flash": {
+      "cache_read": 0.003,
+      "input": 0.15,
+      "output": 0.6
+    },
+    "deepseek-v4-flash": {
+      "cache_read": 0.003,
+      "input": 0.15,
+      "output": 0.6
+    },
+    "deepseek-v4-pro": {
+      "cache_read": 0.022,
+      "input": 0.66,
+      "output": 1.98
+    }
+  },
+  "https://api.openai.com/v1": {
+    "gpt-4.1": {
+      "cache_read": 0.5,
+      "input": 2,
+      "output": 8
+    },
+    "gpt-4.1-mini": {
+      "cache_read": 0.1,
+      "input": 0.4,
+      "output": 1.6
+    },
+    "gpt-4o": {
+      "cache_read": 1.25,
+      "input": 2.5,
+      "output": 10
+    },
+    "gpt-4o-mini": {
+      "cache_read": 0.075,
+      "input": 0.15,
+      "output": 0.6
+    },
+    "gpt-5.2": {
+      "cache_read": 0.175,
+      "input": 1.75,
+      "output": 14
+    },
+    "gpt-5.2-pro": {
+      "input": 21,
+      "output": 168
+    },
+    "gpt-5.4-mini": {
+      "cache_read": 0.075,
+      "input": 0.75,
+      "output": 4.5
+    }
+  }
+}
