@@ -1,6 +1,12 @@
 //! Directory-scoped access for the built-in file tools. Shell commands are separate.
+mod instructions;
+pub(crate) use instructions::Instruction;
+mod patch;
+mod rules;
+mod search;
 use anyhow::{bail, Context, Result};
 use cap_std::fs::{Dir, OpenOptions};
+use rules::Rules;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -72,7 +78,7 @@ impl FileAccess {
         })
     }
 
-    fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {
+    fn absolute(cwd: &Path, path: &str) -> Result<PathBuf> {
         let input = Path::new(path);
         if input.as_os_str().is_empty()
             || input
@@ -96,6 +102,19 @@ impl FileAccess {
                 .context("cannot resolve session working directory")?
                 .join(input)
         };
+        Ok(absolute.components().collect())
+    }
+
+    fn context_root(&self, absolute: &Path) -> Result<&Root> {
+        self.read
+            .iter()
+            .filter(|r| absolute.starts_with(&r.path))
+            .min_by_key(|r| r.path.components().count())
+            .context("outside allowed read directories (configure --read-dir)")
+    }
+
+    fn target(&self, cwd: &Path, path: &str, read: bool, write: bool) -> Result<(Root, PathBuf)> {
+        let absolute = Self::absolute(cwd, path)?;
         let select = |roots: &[Root]| {
             roots
                 .iter()
@@ -119,6 +138,10 @@ impl FileAccess {
         } else {
             None
         };
+        if read {
+            let r = self.context_root(&absolute)?;
+            Rules::check(r, absolute.strip_prefix(&r.path)?, false)?;
+        }
         // For edit, anchor both reading and writing to the narrower of the two grants.
         let root = match (read_root, write_root) {
             (Some(r), Some(w)) => {
@@ -143,7 +166,7 @@ impl FileAccess {
         self.target(cwd, path, read, write).map(|_| ())
     }
 
-    pub(crate) fn read(&self, cwd: &Path, path: &str) -> Result<String> {
+    pub fn read(&self, cwd: &Path, path: &str) -> Result<String> {
         let (root, relative) = self.target(cwd, path, true, false)?;
         let file = root
             .dir
@@ -291,13 +314,8 @@ impl Change {
 }
 
 impl FileAccess {
-    pub(crate) fn plan(
-        &self,
-        cwd: &Path,
-        name: &str,
-        args: &serde_json::Value,
-    ) -> Result<Option<Change>> {
-        if !matches!(name, "write" | "edit" | "delete") {
+    fn single(&self, cwd: &Path, name: &str, args: &serde_json::Value) -> Result<Option<Change>> {
+        if !matches!(name, "write" | "edit" | "delete" | "apply_patch") {
             return Ok(None);
         }
         let field = |key: &str| {
@@ -325,6 +343,11 @@ impl FileAccess {
             Err(e) => return Err(e.into()),
         };
         let after = match name {
+            "apply_patch" => Some(patch::patched(
+                before.as_deref().unwrap(),
+                path,
+                field("patch")?,
+            )?),
             "delete" => None,
             "write" => Some(field("content")?.to_owned()),
             _ => {
@@ -360,7 +383,7 @@ impl History {
         self.new_turn = true;
     }
 
-    pub fn record(&mut self, mut change: Change) {
+    fn record_one(&mut self, mut change: Change) {
         if change.before == change.after {
             return;
         }
@@ -453,6 +476,40 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn context_rules_respect_grants_and_nested_negation() {
+        let f = Fixture::new();
+        let a = FileAccess::new(&f.work, &[], &[]).unwrap();
+        std::fs::create_dir(f.work.join("src")).unwrap();
+        for (p, t) in [
+            (".gitignore", "*.txt\n"),
+            (".asterignore", "!keep.txt\nprivate/"),
+            ("src/.asterignore", "!visible.txt\n/secret"),
+            ("keep.txt", "ok"),
+            ("src/visible.txt", "ok"),
+            ("src/hidden.txt", "no"),
+            ("src/secret", "no"),
+            (".env", "no"),
+        ] {
+            std::fs::write(f.work.join(p), t).unwrap();
+        }
+        for path in ["keep.txt", "src/visible.txt"] {
+            assert_eq!(a.read(&f.work, path).unwrap(), "ok");
+        }
+        for path in ["src/hidden.txt", "src/secret", ".env", "private/file"] {
+            assert!(a
+                .read(&f.work, path)
+                .unwrap_err()
+                .to_string()
+                .contains("ignored"));
+        }
+        assert!(a
+            .read(&f.work, f.outside.join("keep.txt").to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("outside"));
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);

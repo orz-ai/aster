@@ -117,7 +117,13 @@ The built-in `read`, `write`, and `edit` tools default to the directory where As
 cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./src
 ```
 
-Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools and project instructions read by the agent; they do not constrain explicitly supplied `@path` input, session storage, or approved shell commands. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
+**Project instructions**. Aster loads the optional user file `$ASTER_HOME/AGENTS.md` (default `~/.aster/AGENTS.md`) only when its path is already readable. It never grants access to your home or credentials automatically. It then walks from the nearest Git root inside the allowed read tree (otherwise the readable root) to the working directory. Entering a child scope through a file tool, a search directory or an explicit path loads that directory’s `AGENTS.md` for the turn. More specific rules take priority only in their subtree. If a file change discovers new instructions, Aster defers the change so the model can review them before retrying. Missing, ignored or unauthorized instructions are skipped. Open `/status` to inspect sources.
+
+**Native search**. Use `glob` with `{"pattern":"**/*.rs"}` or `grep` with `{"pattern":"fn main","glob":"**/*.rs"}`. Both accept a directory `path` (default `.`), `limit` (50 by default, maximum 200) and `offset`. Pass `next_offset` back as `offset` until null. Results are sorted by directory traversal and paged by matches. Regex search returns one excerpt per matching line (1-based, up to 400 characters). Binary, unreadable or non-UTF-8 files and files over 2 MiB are skipped and counted.
+
+**Context exclusions**. From the outermost allowed read root, Aster applies defaults, then each directory’s `.gitignore` and `.asterignore` in that order. Git-style patterns closer to the file win. Use `!.env.example` to include a sample. Re-include excluded parent directories first. Defaults skip `.env`, `.env.*`, `.git/`, `.aster/`, `node_modules/`, `target/`, `dist/`, `build/`, `.venv/` and `__pycache__/`. Ignored reads report the rule, including explicit references. Negation cannot grant access. File reads reject symbolic links.
+
+Roots must already exist and are resolved to their actual paths at startup. Use those actual paths for absolute file requests. `edit` requires both read and write access. File-tool paths containing `..` are rejected, and symlinks cannot escape the selected root. On Unix, files with multiple hard links are rejected. System file permissions still apply. These checks apply to file tools, project instructions and explicit CLI `@path` input. Session storage and approved shell commands are separate. They are not an OS sandbox and do not defend against every concurrent filesystem change or platform-specific hard-link behavior.
 
 </details>
 
@@ -214,7 +220,9 @@ Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in
 
 ### File review
 
-Review each file with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.
+`apply_patch` accepts `{"files":[{"path":"src/a.rs","patch":"@@ -1 +1 @@\n-old\n+new\n"}]}`. Provide one unified diff per existing UTF-8 file (up to 32 files), with exact old lines and context for insertions. The batch shares a preview and approval. All baselines are checked before writing. A write failure triggers reverse rollback and reports any incomplete recovery. This is not crash-atomic. Use `/undo` to revert the turn.
+
+Review the diff with PgUp / PgDn. Press 1 to apply once or 3 to deny. Option 2 remembers identical arguments and original contents. Full trust and allow mode skip prompts. Overwrites require read and write access. A changed baseline stops the operation. Opt into deletion with `--tools read,write,edit,delete,bash`.
 
 ### Undo
 

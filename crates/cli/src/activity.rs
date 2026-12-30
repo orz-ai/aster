@@ -6,6 +6,11 @@ use storage::session::{Session, StopKind};
 fn source(call: &ToolCall) -> String {
     let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
     match call.name.as_str() {
+        "apply_patch" => format!(
+            "apply_patch · {} 个文件",
+            args["files"].as_array().map_or(0, Vec::len)
+        ),
+        "glob" | "grep" => call.name.clone(),
         "bash" => {
             let mut words = args["command"]
                 .as_str()

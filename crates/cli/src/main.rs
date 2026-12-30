@@ -65,7 +65,7 @@ struct Cli {
     /// Estimated model context window in tokens (set to match your model).
     #[arg(long, global = true)]
     context_window: Option<usize>,
-    /// Enable only the listed tools: read, write, edit, bash, delete (opt-in).
+    /// Enable only the listed tools: read, glob, grep, write, edit, apply_patch, bash, delete (opt-in).
     #[arg(short = 't', long, value_delimiter = ',', conflicts_with = "no_tools")]
     tools: Option<Vec<String>>,
     /// Prompt text; @path includes a UTF-8 file.
@@ -207,7 +207,8 @@ fn run_agent(cli: Cli) -> Result<()> {
     }
     for part in cli.prompt {
         if let Some(path) = part.strip_prefix('@') {
-            let content = std::fs::read_to_string(path)
+            let content = access
+                .read(&cwd, path)
                 .map_err(|error| anyhow::anyhow!("read {path}: {error}"))?;
             parts.push(format!("File: {path}\n{content}"));
         } else {
@@ -262,11 +263,30 @@ fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String
         if no_tools {
             Vec::new()
         } else {
-            vec!["read".into(), "write".into(), "edit".into(), "bash".into()]
+            vec![
+                "read".into(),
+                "glob".into(),
+                "grep".into(),
+                "write".into(),
+                "edit".into(),
+                "apply_patch".into(),
+                "bash".into(),
+            ]
         }
     });
     for tool in &selected {
-        if !["read", "write", "edit", "bash", "delete"].contains(&tool.as_str()) {
+        if ![
+            "read",
+            "glob",
+            "grep",
+            "write",
+            "edit",
+            "apply_patch",
+            "bash",
+            "delete",
+        ]
+        .contains(&tool.as_str())
+        {
             anyhow::bail!("unknown tool: {tool}");
         }
     }

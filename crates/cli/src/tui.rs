@@ -29,6 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
+    InstructionSources(Vec<String>),
     Delta(String),
     ContextUsage(domain::Billing, usize, Option<usize>, bool, bool),
     ToolPreview(String),
@@ -252,6 +253,7 @@ struct App {
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
     busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
     scroll: ScrollState,    // 消息区的滚动位置
+    instruction_sources: Vec<String>,
     status_scroll: Option<usize>,
     help: bool, // 是否显示帮助面板/快捷键提示
     session_dir: Option<PathBuf>,
@@ -302,8 +304,16 @@ impl ScrollState {
 impl App {
     fn status_details(&self) -> String {
         let mut details = format!("模型  {}", self.model);
+        let sources = if self.instruction_sources.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n生效指令（就近优先）\n{}",
+                self.instruction_sources.join("\n")
+            )
+        };
         let Some((used, window, fallback, billing, compacted)) = self.context_usage else {
-            return format!("{details}\n\n尚无用量记录");
+            return format!("{details}\n\n尚无用量记录{sources}");
         };
         let limit = window.filter(|&n| n > 0).map_or_else(
             || "窗口未知".into(),
@@ -326,6 +336,7 @@ impl App {
             details.push_str("\n\n");
             details.push_str(&format_totals(label, t));
         }
+        details.push_str(&sources);
         details
     }
 
@@ -375,6 +386,7 @@ impl App {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: agent.instruction_sources(),
             status_scroll: None,
             help: false,
             session_dir: agent.session_dir().map(|p| p.to_owned()),
@@ -834,6 +846,7 @@ impl App {
                     Err(error) => self.error(format!("切换会话失败: {error}")),
                 }
             }
+            UiEvent::InstructionSources(sources) => self.instruction_sources = sources,
             UiEvent::SessionInfo(id, path) => {
                 self.session_id = id;
                 self.session_path = path;
@@ -1204,6 +1217,10 @@ pub fn interactive(
     }));
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
+            let update_sources = matches!(
+                &command,
+                Command::New | Command::Switch(_) | Command::Run(..)
+            );
             match command {
                 Command::Activity(all) => {
                     let _ = event_tx.send(UiEvent::LocalResult(Ok(crate::activity::report(
@@ -1311,6 +1328,9 @@ pub fn interactive(
                         break;
                     }
                 }
+            }
+            if update_sources {
+                let _ = event_tx.send(UiEvent::InstructionSources(agent.instruction_sources()));
             }
         }
     });
@@ -2824,6 +2844,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3004,6 +3025,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3186,6 +3208,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3289,6 +3312,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: Some(dir.clone()),
@@ -3330,6 +3354,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3608,6 +3633,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3683,6 +3709,7 @@ mod tests {
             busy: false,
             scroll: Default::default(),
             work: Default::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3826,6 +3853,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3872,6 +3900,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3914,6 +3943,7 @@ mod tests {
             busy: false,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
@@ -3971,6 +4001,7 @@ mod tests {
             busy: true,
             work: Default::default(),
             scroll: ScrollState::default(),
+            instruction_sources: Vec::new(),
             status_scroll: None,
             help: false,
             session_dir: None,
