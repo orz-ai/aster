@@ -1761,11 +1761,13 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     }
     let context = match app.context_usage {
         Some((used, window, fallback, _, _, compacted)) => {
-            let limit = window.map_or_else(|| "?".into(), compact_tokens);
+            let limit = window
+                .filter(|_| !fallback)
+                .map(|n| format!("/{}", compact_tokens(n)))
+                .unwrap_or_default();
             format!(
-                "~{}/{limit}{}{}",
+                "~{}{limit}{}",
                 compact_tokens(used),
-                if fallback { "*" } else { "" },
                 if compacted { "+" } else { "" }
             )
         }
@@ -2627,7 +2629,12 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k/33k*+"));
+        assert!(wide.contains("~12k+") && !wide.contains("/33k"));
+        app.context_usage.as_mut().unwrap().2 = false;
+        assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
+            .to_string()
+            .contains("~12k/33k+"));
+        app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
         assert!(wide.contains("/status"));
         let (cancel, _) = tokio::sync::watch::channel(false);
