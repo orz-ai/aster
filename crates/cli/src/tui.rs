@@ -30,7 +30,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
     Delta(String),
-    ContextUsage(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool),
+    ContextUsage(domain::Billing, usize, Option<usize>, bool, bool),
     ToolPreview(String),
     ToolStart {
         name: String,
@@ -222,7 +222,7 @@ struct App {
     slash_selected: usize,
     connect_picker: Option<usize>,
     cancel_turn: Option<tokio::sync::watch::Sender<bool>>,
-    context_usage: Option<(usize, Option<usize>, bool, Option<u64>, Option<u64>, bool)>,
+    context_usage: Option<(usize, Option<usize>, bool, domain::Billing, bool)>,
     approval: Option<ApprovalPrompt>,
 }
 
@@ -544,21 +544,30 @@ impl App {
             ));
         } else if prompt == "/status" {
             let context = match self.context_usage {
-                Some((used, window, fallback, input, output, compacted)) => {
-                    let window = window.map_or_else(|| "未知".into(), |n| n.to_string());
+                Some((used, window, fallback, billing, compacted)) => {
+                    let window = window.filter(|n| *n > 0).map_or_else(
+                        || "未知".into(),
+                        |n| {
+                            format!(
+                                "{n} token · 占用 {:.1}% · 90% 自动压缩",
+                                used as f64 * 100.0 / n as f64
+                            )
+                        },
+                    );
                     let label = if fallback {
                         "保守压缩阈值，并非模型实际窗口"
                     } else {
                         "配置、供应商或本会话保存的窗口"
                     };
-                    let usage = match (input, output) {
-                        (Some(i), Some(o)) => {
-                            format!("最近一次有记录的供应商用量: 输入 {i} · 输出 {o} token")
-                        }
-                        _ => "无可用的供应商记录，按当前消息和工具估算".into(),
-                    };
+                    let usage = [
+                        ("最近请求", billing.last),
+                        ("本轮", billing.turn),
+                        ("会话累计", billing.session),
+                    ]
+                    .map(|(label, totals)| format_totals(label, totals))
+                    .join("\n");
                     format!(
-                        "当前上下文: 约 {used} token{}\n窗口: {window} token（{label}）\n{usage}",
+                        "当前上下文: 约 {used} token{}\n窗口: {window}（{label}）\n{usage}",
                         if compacted { "（已压缩）" } else { "" }
                     )
                 }
@@ -837,8 +846,8 @@ impl App {
             UiEvent::Success(text) => self.success(text),
             UiEvent::Warning(text) => self.warning(text),
             UiEvent::Error(text) => self.error(text),
-            UiEvent::ContextUsage(used, window, fallback, input, output, compacted) => {
-                self.context_usage = Some((used, window, fallback, input, output, compacted))
+            UiEvent::ContextUsage(billing, used, window, fallback, compacted) => {
+                self.context_usage = Some((used, window, fallback, billing, compacted))
             }
             UiEvent::Approval(request, reply) => {
                 self.approval = Some(ApprovalPrompt {
@@ -1712,6 +1721,37 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 // Footer details are available through /status; this row adapts to terminal width.
+fn format_totals(label: &str, t: domain::Totals) -> String {
+    if t.requests == 0 {
+        return format!("{label} · 暂无记录");
+    }
+    let count = |n: Option<u64>| n.map_or_else(|| "未知".into(), |n| n.to_string());
+    let total = t.input.zip(t.output).and_then(|(i, o)| i.checked_add(o));
+    let cost = match t.nano_usd {
+        None => "未知".to_owned(),
+        Some(n) => {
+            let source = if t.estimated {
+                "估算"
+            } else {
+                "供应商返回"
+            };
+            let usd = format!("{:.9}", n as f64 / 1e9);
+            format!(
+                "{} USD（{source}）",
+                usd.trim_end_matches('0').trim_end_matches('.')
+            )
+        }
+    };
+    format!(
+        "{label} · {} 次 · 输入 {}（含缓存命中 {}） · 输出 {} · 合计 {} · 费用 {cost}",
+        t.requests,
+        count(t.input),
+        count(t.cached),
+        count(t.output),
+        count(total)
+    )
+}
+
 fn compact_tokens(value: usize) -> String {
     match value {
         0..=999 => value.to_string(),
@@ -1760,7 +1800,7 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         );
     }
     let context = match app.context_usage {
-        Some((used, window, fallback, _, _, _)) => {
+        Some((used, window, fallback, _, _)) => {
             let limit = window
                 .filter(|&n| n > 0)
                 .map(|n| {
@@ -2605,7 +2645,22 @@ mod tests {
             connect_picker: None,
             cancel_turn: None,
             approval: None,
-            context_usage: Some((12_345, Some(128_000), true, Some(4567), Some(890), true)),
+            context_usage: Some((
+                12_345,
+                Some(128_000),
+                true,
+                {
+                    let mut b = domain::Billing::default();
+                    b.record(Some(domain::ModelUsage {
+                        input_tokens: Some(4567),
+                        output_tokens: Some(890),
+                        cached_tokens: Some(123),
+                        ..Default::default()
+                    }));
+                    b
+                },
+                true,
+            )),
         };
         for width in 1..=120 {
             let line = footer_line(&app, width, Color::Cyan, Color::Gray);
@@ -2657,6 +2712,9 @@ mod tests {
         assert!(details.contains("128000"));
         assert!(details.contains("保守压缩阈值"));
         assert!(details.contains("4567"));
+        assert!(details.contains("含缓存命中 123"));
+        assert!(details.contains("合计 5457"));
+        assert!(details.contains("费用 未知"));
         assert!(details.contains("890"));
         assert!(details.contains("已压缩"));
     }

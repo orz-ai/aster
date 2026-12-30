@@ -28,6 +28,8 @@ pub enum HarnessEvent {
 pub enum AgentEvent {
     TextDelta(String),
     ContextUsage {
+        #[serde(default)]
+        billing: crate::Billing,
         estimated_tokens: usize,
         window: Option<usize>,
         window_is_fallback: bool,

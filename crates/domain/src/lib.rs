@@ -1,3 +1,5 @@
+pub mod billing;
+pub use billing::{Billing, Totals};
 pub mod backend;
 pub mod evaluator;
 pub mod event;

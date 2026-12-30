@@ -484,12 +484,13 @@ mod tests {
     async fn chat_stream_captures_usage_without_changing_output() {
         use crate::OpenAiProvider;
         use domain::{ModelProvider, ModelRequest, ModelUsage};
-        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let report = r#"data: {"choices":[],"usage":{"prompt_tokens":123,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":100},"cost_usd":0.00012}}"#;
+        let body = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello\"}}}}]}}\n\n{report}\n\n{report}\n\ndata: [DONE]\n\n");
         let (url, count, task) = server(
             vec![response(
                 "200 OK",
                 "Content-Type: text/event-stream\r\n",
-                body,
+                &body,
             )],
             Duration::ZERO,
         )
@@ -508,8 +509,11 @@ mod tests {
         assert_eq!(
             result.usage,
             Some(ModelUsage {
-                input_tokens: 123,
-                output_tokens: 7
+                input_tokens: Some(123),
+                output_tokens: Some(7),
+                cached_tokens: Some(100),
+                nano_usd: Some(120000),
+                ..Default::default()
             })
         );
         assert_eq!(result.output.text(), "hello");

@@ -263,7 +263,7 @@ mod tests {
             let text = format!(
                 "data: {}\n\ndata: {}\n\n",
                 json!({"type":"response.output_text.delta","delta":"hello"}),
-                json!({"type":"response.completed","response":{"usage":{"input_tokens":123,"output_tokens":45},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":123,"output_tokens":45,"input_tokens_details":{"cached_tokens":90}},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","namespace":"aster","call_id":"call","name":"read","arguments":"{}"}]}})
             );
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();
         });
@@ -291,8 +291,10 @@ mod tests {
         assert_eq!(
             result.usage,
             Some(domain::ModelUsage {
-                input_tokens: 123,
-                output_tokens: 45
+                input_tokens: Some(123),
+                output_tokens: Some(45),
+                cached_tokens: Some(90),
+                ..Default::default()
             })
         );
         assert!(

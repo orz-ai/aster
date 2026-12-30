@@ -253,20 +253,19 @@ pub(crate) fn provider_for(
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
     Arc::new(move |event| match event {
         AgentEvent::ContextUsage {
+            billing,
             estimated_tokens,
             window,
             window_is_fallback,
-            last_input_tokens,
-            last_output_tokens,
             compacted,
+            ..
         } => {
             if let Some(ui) = &ui {
                 let _ = ui.send(UiEvent::ContextUsage(
+                    billing,
                     estimated_tokens,
                     window,
                     window_is_fallback,
-                    last_input_tokens,
-                    last_output_tokens,
                     compacted,
                 ));
             }

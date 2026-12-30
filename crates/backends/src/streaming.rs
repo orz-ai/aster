@@ -110,52 +110,69 @@ pub async fn read_message(
 
 pub(crate) fn usage(value: &Value) -> Option<ModelUsage> {
     let usage = value.get("usage")?;
-    let input = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))?
-        .as_u64()?;
-    let output = usage
-        .get("completion_tokens")
-        .or_else(|| usage.get("output_tokens"))
+    let field = |key: &str| usage.get(key)?.as_u64();
+    let total = field("total_tokens");
+    let input = field("prompt_tokens").or_else(|| field("input_tokens"));
+    let output = field("completion_tokens").or_else(|| field("output_tokens"));
+    if total.zip(input).is_some_and(|(t, i)| t < i) || total.zip(output).is_some_and(|(t, o)| t < o)
+    {
+        return None;
+    }
+    let input_tokens = input.or_else(|| total?.checked_sub(output?));
+    let output_tokens = output.or_else(|| total?.checked_sub(input?));
+    let cached_tokens = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
         .and_then(Value::as_u64)
-        .or_else(|| usage.get("total_tokens")?.as_u64()?.checked_sub(input))?;
-    if input == 0 {
+        .or_else(|| field("prompt_cache_hit_tokens"))
+        .filter(|n| input_tokens.is_none_or(|i| *n <= i));
+    let cost = usage.get("cost_usd").or_else(|| {
+        let usd = usage.get("currency")?.as_str()?.eq_ignore_ascii_case("USD");
+        usd.then(|| &usage["cost"])
+    });
+    let nano_usd = cost
+        .and_then(Value::as_f64)
+        .and_then(crate::pricing::nano_usd);
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cached_tokens.is_none()
+        && nano_usd.is_none()
+    {
         return None;
     }
     Some(ModelUsage {
-        input_tokens: input,
-        output_tokens: output,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        nano_usd,
+        estimated: false,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reads_usage_from_chat_and_responses_payloads() {
-        let expected = Some(ModelUsage {
-            input_tokens: 123,
-            output_tokens: 17,
-        });
-        assert_eq!(
-            usage(&json!({"usage":{"prompt_tokens":123,"completion_tokens":17}})),
-            expected
-        );
-        assert_eq!(
-            usage(&json!({"usage":{"input_tokens":123,"output_tokens":17}})),
-            expected
-        );
-        assert_eq!(
-            usage(
-                &json!({"usage":{"prompt_tokens":123,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":100}}})
-            ),
-            expected
-        );
-        assert_eq!(
-            usage(&json!({"usage":{"prompt_tokens":123,"total_tokens":10}})),
-            None
-        );
-        assert_eq!(usage(&json!({"choices":[]})), None);
-        assert_eq!(usage(&json!({"usage":{"prompt_tokens":123}})), None);
-    }
+#[test]
+fn reads_usage_from_chat_and_responses_payloads() {
+    let parse = |u: Value| usage(&json!({"usage":u})).unwrap();
+    let chat = parse(
+        json!({"prompt_tokens":123,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":100}}),
+    );
+    assert_eq!(chat.input_tokens, Some(123));
+    assert_eq!(chat.output_tokens, Some(17));
+    assert_eq!(chat.cached_tokens, Some(100));
+    assert_eq!(
+        chat,
+        parse(
+            json!({"input_tokens":123,"output_tokens":17,"input_tokens_details":{"cached_tokens":100}})
+        )
+    );
+    assert_eq!(
+        chat,
+        parse(json!({"prompt_tokens":123,"completion_tokens":17,"prompt_cache_hit_tokens":100}))
+    );
+    assert_eq!(parse(json!({"prompt_tokens":123})).output_tokens, None);
+    assert_eq!(parse(json!({"cost_usd":0.001})).nano_usd, Some(1000000));
+    assert_eq!(
+        usage(&json!({"usage":{"prompt_tokens":123,"total_tokens":10}})),
+        None
+    );
+    assert_eq!(usage(&json!({"choices":[]})), None);
 }

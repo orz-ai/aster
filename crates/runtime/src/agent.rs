@@ -166,6 +166,9 @@ impl CodingAgent {
             self.context_summary = None;
             self.summary_model = None;
         }
+        if self.session.model_selection.as_ref() != Some(&selection) {
+            self.session.billing.begin_turn();
+        }
         self.session.model_selection = Some(selection);
         self.last_usage = None;
         self.provider = provider;
@@ -185,6 +188,11 @@ impl CodingAgent {
         {
             self.context_summary = None;
             self.summary_model = None;
+        }
+        if self.session.model_selection.is_some()
+            || self.provider.context_cache_identity() != provider.context_cache_identity()
+        {
+            self.session.billing.begin_turn();
         }
         self.provider = provider;
         self.session.model_selection = None;
@@ -330,6 +338,11 @@ impl CodingAgent {
     }
 
     fn record_message(&mut self, message: Message) -> Result<()> {
+        match &message {
+            Message::User { .. } => self.session.billing.begin_turn(),
+            Message::Assistant { .. } => self.session.billing.record(None),
+            _ => {}
+        }
         self.record_with_usage(message, None)
     }
     fn record_with_usage(
@@ -344,6 +357,7 @@ impl CodingAgent {
                     .context("session log is not initialized")?,
                 &message,
                 snapshot.as_ref(),
+                matches!(message, Message::Assistant { .. }).then_some(&self.session.billing),
             )?;
         }
         if snapshot.is_some() {
@@ -446,7 +460,11 @@ impl CodingAgent {
         };
         self.last_usage = None;
         let index = snapshot.after_message;
-        if index == 0 || index > self.session.messages.len() || snapshot.usage.input_tokens == 0 {
+        if index == 0
+            || index > self.session.messages.len()
+            || snapshot.usage.input_tokens.unwrap_or_default() == 0
+            || snapshot.usage.output_tokens.is_none()
+        {
             return;
         }
         // The projected suffix includes the measured reply and every later message.
@@ -482,8 +500,8 @@ impl CodingAgent {
                 } else {
                     serde_json::to_vec(trailing).map_or(0, |v| v.len().div_ceil(2))
                 };
-                return (usage.input_tokens as usize)
-                    .saturating_add(usage.output_tokens as usize)
+                return (usage.input_tokens.unwrap_or_default() as usize)
+                    .saturating_add(usage.output_tokens.unwrap_or_default() as usize)
                     .saturating_add(trailing);
             }
         }
@@ -493,11 +511,12 @@ impl CodingAgent {
     fn emit_context_usage(&self, estimate: usize) {
         let window = self.known_window();
         (self.on_event)(AgentEvent::ContextUsage {
+            billing: self.session.billing,
             estimated_tokens: estimate,
             window: Some(window.unwrap_or(FALLBACK_CONTEXT_WINDOW)),
             window_is_fallback: window.is_none(),
-            last_input_tokens: self.last_usage.map(|(_, usage)| usage.input_tokens),
-            last_output_tokens: self.last_usage.map(|(_, usage)| usage.output_tokens),
+            last_input_tokens: self.last_usage.and_then(|(_, usage)| usage.input_tokens),
+            last_output_tokens: self.last_usage.and_then(|(_, usage)| usage.output_tokens),
             compacted: self.context_summary.is_some(),
         });
     }
@@ -595,6 +614,11 @@ impl CodingAgent {
                             ))
                         }
                     };
+                    self.session.billing.record(response.usage);
+                    if let (Some(_), Some(path)) = (&self.session_dir, &self.session_path) {
+                        Session::append_billing(path, &self.session.billing)?;
+                    }
+                    self.emit_context_usage(estimate);
                     let mut next = response.output.text();
                     if next.trim().is_empty() {
                         bail!("context summarization returned no text; conversation was preserved");
@@ -754,7 +778,10 @@ impl CodingAgent {
                     _ => None,
                 })
                 .collect();
-            let usage = response.usage.filter(|u| u.input_tokens > 0);
+            self.session.billing.record(response.usage);
+            let usage = response
+                .usage
+                .filter(|u| u.input_tokens.unwrap_or_default() > 0 && u.output_tokens.is_some());
             let snapshot = usage
                 .zip(request_hash)
                 .map(|(usage, request_hash)| UsageSnapshot {
@@ -1731,8 +1758,11 @@ mod tests {
                 },
                 streamed: false,
                 usage: Some(domain::ModelUsage {
-                    input_tokens: 1234,
-                    output_tokens: 50,
+                    input_tokens: Some(1234),
+                    output_tokens: Some(50),
+                    cached_tokens: Some(1000),
+                    nano_usd: Some(12345),
+                    estimated: true,
                 }),
             })
         }
@@ -1777,6 +1807,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switching_models_preserves_cost_without_reusing_last_turn() {
+        let dir = std::env::temp_dir().join(format!("aster-cost-{}", uuid::Uuid::new_v4()));
+        let mut resumed = CodingAgent::new(
+            Arc::new(UsageProvider),
+            Session::new(dir.clone()),
+            Some(dir.clone()),
+            None,
+            vec![],
+        );
+        resumed.turn("hello").await.unwrap();
+        resumed.turn("again").await.unwrap();
+        let path = resumed.session_path().unwrap().to_owned();
+        resumed
+            .set_provider(
+                Arc::new(UsageProvider),
+                serde_json::json!({"model":"other"}),
+            )
+            .unwrap();
+        assert_eq!(resumed.session.billing.turn.requests, 0);
+        assert_eq!(resumed.session.billing.session.requests, 2);
+        let switched = Session::load(&path).unwrap();
+        assert_eq!(switched.billing, resumed.session.billing);
+        resumed.turn("new model").await.unwrap();
+        let loaded = Session::load(&path).unwrap();
+        assert_eq!(loaded.billing.session.nano_usd, Some(37035));
+        assert_eq!(loaded.billing.turn.nano_usd, Some(12345));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn saved_usage_survives_restart_switch_and_unfinished_tail() {
         let dir = std::env::temp_dir().join(format!("aster-usage-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1799,6 +1859,8 @@ mod tests {
             Some(path.clone()),
             vec![],
         );
+        assert_eq!(resumed.session.billing.session.input, Some(2468));
+        assert_eq!(resumed.session.billing.turn.output, Some(50));
         assert_eq!(resumed.known_window(), Some(128000));
         resumed.set_context_window(Some(64000));
         assert_eq!(resumed.known_window(), Some(64000));
@@ -1819,7 +1881,10 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(resumed.session.billing.session.cached, Some(2000));
+        assert_eq!(resumed.session.billing.session.nano_usd, Some(24690));
         resumed.clear();
+        assert_eq!(resumed.session.billing.session.requests, 0);
         Session::append(
             &path,
             &Message::User {
@@ -2124,6 +2189,8 @@ mod tests {
         assert!(agent.context_summary.is_some());
         agent.turn("继续").await.unwrap();
         let calls = provider.requests.lock().unwrap();
+        assert_eq!(agent.session.billing.turn.requests, calls.len() as u64);
+        assert_eq!(Session::load(&path).unwrap().billing, agent.session.billing);
         let (last, chunks) = calls.split_last().unwrap();
         assert!(chunks
             .iter()
