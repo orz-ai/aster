@@ -1760,16 +1760,12 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         );
     }
     let context = match app.context_usage {
-        Some((used, window, fallback, _, _, compacted)) => {
+        Some((used, window, fallback, _, _, _)) => {
             let limit = window
                 .filter(|_| !fallback)
                 .map(|n| format!("/{}", compact_tokens(n)))
                 .unwrap_or_default();
-            format!(
-                "~{}{limit}{}",
-                compact_tokens(used),
-                if compacted { "+" } else { "" }
-            )
+            format!("~{}{limit}", compact_tokens(used))
         }
         None => "--".into(),
     };
@@ -1782,20 +1778,12 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
         "Esc 停止"
     } else if app.scroll.offset > 0 {
         "Esc 回到底部"
-    } else if width >= 56
-        && app
-            .messages
-            .iter()
-            .any(|m| matches!(m.role, Role::Tool | Role::ToolError))
-    {
-        "Ctrl+O 执行详情"
-    } else if width >= 80 {
-        "/status · /help"
     } else {
-        "/help"
+        ""
     };
-    let show_hint = (app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
-        || width >= context.width() + hint.width() + 12;
+    let show_hint = !hint.is_empty()
+        && ((app.busy && app.cancel_turn.is_some() && width >= hint.width() + 4)
+            || width >= context.width() + hint.width() + 12);
     let hint_width = if show_hint { hint.width() + 3 } else { 0 };
     let content_width = width.saturating_sub(hint_width);
     let context = clip_columns(&context, content_width);
@@ -2629,14 +2617,22 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k+") && !wide.contains("/33k"));
+        assert!(wide.contains("~12k · ") && !wide.contains("/33k"));
         app.context_usage.as_mut().unwrap().2 = false;
         assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
             .to_string()
-            .contains("~12k/33k+"));
+            .contains("~12k/33k · "));
         app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
-        assert!(wide.contains("/status"));
+        assert!(!wide.contains("/status"));
+        app.messages.push(Message {
+            role: Role::Tool,
+            text: "read file".into(),
+        });
+        assert_eq!(
+            footer_line(&app, 120, Color::Cyan, Color::Gray).to_string(),
+            wide
+        );
         let (cancel, _) = tokio::sync::watch::channel(false);
         app.busy = true;
         app.cancel_turn = Some(cancel);
