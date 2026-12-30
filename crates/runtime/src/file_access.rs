@@ -1,4 +1,6 @@
 //! Directory-scoped access for the built-in file tools. Shell commands are separate.
+mod instructions;
+pub(crate) use instructions::Instruction;
 mod patch;
 mod rules;
 mod search;

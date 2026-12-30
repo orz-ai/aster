@@ -106,6 +106,9 @@ impl Agent {
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok());
     }
+    pub fn instruction_sources(&self) -> Vec<String> {
+        self.inner.instruction_sources()
+    }
     pub fn refresh_context(&mut self) {
         self.inner.refresh_context();
     }

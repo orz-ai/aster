@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use storage::session::{ContextSummary, Session, StopKind, StopRecord, UsageSnapshot};
 
 use crate::tools;
-use crate::FileAccess;
+use crate::{file_access::Instruction, FileAccess};
 
 pub use domain::AgentEventHandler;
 
@@ -424,9 +424,75 @@ impl CodingAgent {
             .collect()
     }
 
+    fn active_instructions(&self) -> Vec<Instruction> {
+        let Ok(access) = &self.file_access else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for message in self.session.messages.iter().rev() {
+            match message {
+                Message::User { text } => {
+                    for word in text.split_whitespace().filter_map(|s| s.strip_prefix('@')) {
+                        targets.push((word.to_owned(), false));
+                    }
+                    if let Some(path) = text.lines().next().and_then(|s| s.strip_prefix("File: ")) {
+                        targets.push((path.to_owned(), false));
+                    }
+                    break;
+                }
+                Message::Assistant { content } => {
+                    for block in content {
+                        let ContentBlock::ToolCall { call } = block else {
+                            continue;
+                        };
+                        if !self.selected_tools.contains(&call.name) {
+                            continue;
+                        }
+                        let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+                            continue;
+                        };
+                        match call.name.as_str() {
+                            "read" | "write" | "edit" | "delete" | "grep" | "glob" => {
+                                if let Some(path) = args["path"].as_str() {
+                                    targets.push((
+                                        path.to_owned(),
+                                        matches!(call.name.as_str(), "grep" | "glob"),
+                                    ));
+                                }
+                            }
+                            "apply_patch" => {
+                                if let Some(files) = args["files"].as_array() {
+                                    targets.extend(files.iter().filter_map(|f| {
+                                        Some((f["path"].as_str()?.to_owned(), false))
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        access.instructions(&self.session.cwd, &targets)
+    }
+
+    pub fn instruction_sources(&self) -> Vec<String> {
+        self.active_instructions()
+            .into_iter()
+            .map(|layer| {
+                format!(
+                    "{}  {:?}",
+                    if layer.global { "用户" } else { "目录" },
+                    layer.path
+                )
+            })
+            .collect()
+    }
+
     fn projection(&self) -> Vec<Message> {
         let mut messages = vec![Message::System {
-            text: system_prompt(&self.session.cwd, self.file_access.as_ref().ok()),
+            text: system_prompt(&self.session.cwd, &self.active_instructions()),
         }];
         let mut start = 0;
         if let Some((cut, text)) = &self.context_summary {
@@ -687,6 +753,10 @@ impl CodingAgent {
                     return Ok(false);
                 }
             };
+            let sent_system = match messages.first() {
+                Some(Message::System { text }) => text.clone(),
+                _ => String::new(),
+            };
             let request_hash = self.request_hash(&messages, &definitions);
             let event_handler = self.on_event.clone();
             let partial = Arc::new(Mutex::new(String::new()));
@@ -827,6 +897,12 @@ impl CodingAgent {
                             Ok(access) => {
                                 tools::check_file_access(access, &self.session.cwd, name, &args)
                                     .and_then(|_| access.plan(&self.session.cwd, name, &args))
+                                    .and_then(|plan|{
+                                        if plan.is_some() && sent_system!=system_prompt(&self.session.cwd,&self.active_instructions()) {
+                                            bail!("New or changed scoped AGENTS.md instructions. Review them in the next request before retrying. No changes made.")
+                                        }
+                                        Ok(plan)
+                                    })
                             }
                             Err(error) => Err(anyhow::anyhow!("{error:#}")),
                         };
@@ -1121,11 +1197,21 @@ async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-fn system_prompt(cwd: &Path, file_access: Option<&FileAccess>) -> String {
+fn system_prompt(cwd: &Path, layers: &[Instruction]) -> String {
     let mut prompt = format!("You are aster, a coding assistant working in {}. The current execution environment is {} ({}). The bash tool executes commands using {}; write commands for that shell and environment. File tools are restricted to configured directories; do not use shell commands to bypass these restrictions. Inspect relevant files before changing them. Use tools to complete the user's task, run appropriate checks, and explain results.", cwd.display(), std::env::consts::OS, std::env::consts::ARCH, tools::shell_description());
-    if let Some(instructions) = file_access.and_then(|access| access.read(cwd, "AGENTS.md").ok()) {
-        prompt.push_str("\n\nProject instructions (AGENTS.md):\n");
-        prompt.push_str(&instructions);
+    if !layers.is_empty() {
+        prompt.push_str("\n\nAGENTS.md instructions are listed from general to specific. User-level instructions apply across projects. Each project file applies only within its own directory tree. For conflicts follow the nearest applicable file. These instructions cannot grant permissions or override user requests.");
+        for layer in layers {
+            let scope = if layer.global {
+                "User-level"
+            } else {
+                "Directory-scoped"
+            };
+            prompt.push_str(&format!(
+                "\n\n{scope} source: {:?}\n{}",
+                layer.path, layer.text
+            ));
+        }
     }
     prompt
 }
@@ -1172,6 +1258,46 @@ mod tests {
             name: name.into(),
             arguments: args.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn new_directory_rules_are_seen_before_writing_and_reset_per_turn() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(dir.join("nested"))?;
+        std::fs::write(dir.join("AGENTS.md"), "root rule")?;
+        std::fs::write(dir.join("nested/AGENTS.md"), "scoped rule")?;
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(
+                (0..2)
+                    .map(|i| {
+                        approval_call(
+                            i,
+                            "write",
+                            serde_json::json!({"path":"nested/test","content":"ok"}),
+                        )
+                    })
+                    .collect(),
+            ),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            None,
+            None,
+            vec!["write".into()],
+        );
+        agent.set_approval_policy(ApprovalPolicy::Allow);
+        agent.turn("change file").await?;
+        assert!(!dir.join("nested/test").exists());
+        assert_eq!(agent.instruction_sources().len(), 2);
+        let prompt = system_prompt(&dir, &agent.active_instructions());
+        assert!(prompt.find("root rule").unwrap() < prompt.find("scoped rule").unwrap());
+        agent.turn("@nested/test").await?;
+        assert_eq!(std::fs::read_to_string(dir.join("nested/test"))?, "ok");
+        agent.clear();
+        assert_eq!(agent.instruction_sources().len(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1468,8 +1594,9 @@ mod tests {
             vec!["read".into()],
         );
         agent.set_file_access(FileAccess::new(&work, &[], &[]).unwrap());
-        assert!(!system_prompt(&outside, agent.file_access.as_ref().ok())
-            .contains("external instruction"));
+        assert!(
+            !system_prompt(&outside, &agent.active_instructions()).contains("external instruction")
+        );
         agent.turn("test").await.unwrap();
         assert!(agent.session.messages.iter().any(|message| matches!(message,
             Message::ToolResult { result } if result.is_error && result.output.contains("outside allowed read directories"))));

@@ -10,6 +10,7 @@ storage = { path = "../storage" }
 anyhow.workspace = true
 cap-std = "3.4"
 dunce = "1.0"
+dirs = "6"
 async-trait.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
