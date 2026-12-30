@@ -2208,6 +2208,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
     if app.work.selected.is_none()
+        && app.model_picker.is_none()
         && app.status_scroll.is_none()
         && app.provider_picker.is_none()
         && !app.help
@@ -2528,10 +2529,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         );
     }
     if let Some(picker) = &app.model_picker {
-        let popup = centered(76, 18, area);
-        clear_popup(frame, popup);
         let provider = picker.current_provider(&app.config);
-        let width = popup.width.saturating_sub(2) as usize;
         let (title, hint) = match provider {
             Some(p) => (
                 format!(" 选择模型 · {} ", p.name),
@@ -2542,34 +2540,83 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                 "↑↓ 选择 · Enter 查看模型 · Esc 关闭",
             ),
         };
-        let rows: Vec<String> = if provider.is_some() {
+        let rows: Vec<(&str, String)> = if provider.is_some() {
             picker
                 .filtered()
                 .into_iter()
                 .map(|(name, selection)| {
-                    if app.config.default.as_ref() == Some(selection) {
-                        format!("{name} [默认]")
+                    let badge = if app.config.default.as_ref() == Some(selection) {
+                        "默认"
                     } else {
-                        name.clone()
-                    }
+                        ""
+                    };
+                    (name.as_str(), badge.to_owned())
                 })
                 .collect()
         } else {
             picker
                 .providers(&app.config)
                 .into_iter()
-                .map(|p| format!("{}  ·  {} 个模型", p.name, p.models.len()))
+                .map(|p| (p.name.as_str(), format!("{} 个模型", p.models.len())))
                 .collect()
         };
-        let visible = popup.height.saturating_sub(6).max(1) as usize;
+        let longest = rows
+            .iter()
+            .map(|(name, badge)| name.width() + badge.width() + 4)
+            .max()
+            .unwrap_or(0);
+        let desired = longest.max(hint.width()).max(title.width()).clamp(42, 72);
+        let popup = centered(
+            (desired + 4) as u16,
+            rows.len().clamp(1, 12) as u16 + 5,
+            area,
+        );
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(clip_columns(&title, popup.width.saturating_sub(2) as usize))
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let width = inner.width as usize;
+        let dim = Style::default().fg(Color::Rgb(165, 178, 184));
+        let mut lines = Vec::new();
+        if inner.height >= 2 && width >= 7 {
+            let prefix = "搜索  ";
+            let mut query = picker.query.as_str();
+            let available = width - prefix.width() - 1;
+            if query.width() > available {
+                let mut used = 0;
+                let mut start = query.len();
+                for (i, g) in query.grapheme_indices(true).rev() {
+                    used += g.width();
+                    if used > available {
+                        break;
+                    }
+                    start = i;
+                }
+                query = &query[start..];
+            }
+            lines.push(Line::from(vec![
+                Span::styled(prefix, dim),
+                Span::raw(query),
+            ]));
+            frame.set_cursor_position((inner.x + (prefix.width() + query.width()) as u16, inner.y));
+        }
+        if inner.height >= 4 {
+            let divider = picker
+                .feedback
+                .as_ref()
+                .map(|s| clip_columns(s, width))
+                .unwrap_or_else(|| "─".repeat(width));
+            lines.push(Line::styled(divider, dim));
+        }
+        let show_hint = inner.height >= 3;
+        let visible = (inner.height as usize).saturating_sub(lines.len() + usize::from(show_hint));
         let start = (picker.selected + 1).saturating_sub(visible);
-        let mut lines = vec![
-            Line::from(clip_columns(&format!("搜索  {}", picker.query), width)),
-            Line::from(clip_columns(
-                picker.feedback.as_deref().unwrap_or(""),
-                width,
-            )),
-        ];
         if rows.is_empty() {
             let empty = if !picker.query.is_empty() {
                 "没有匹配项"
@@ -2578,34 +2625,44 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             } else {
                 "暂无服务商，请先用 /providers 添加"
             };
-            lines.push(Line::from(empty));
+            lines.push(Line::from(clip_columns(empty, width)));
         }
-        for (index, name) in rows.iter().enumerate().skip(start).take(visible) {
+        for (index, (name, badge)) in rows.iter().enumerate().skip(start).take(visible) {
             let selected = index == picker.selected;
-            lines.push(Line::styled(
-                clip_columns(
-                    &format!("{} {name}", if selected { marker } else { " " }),
-                    width,
+            let badge = if width >= badge.width() + 10 {
+                badge.as_str()
+            } else {
+                ""
+            };
+            let room = width.saturating_sub(2 + badge.width());
+            let name = clip_columns(name, room.saturating_sub(usize::from(!badge.is_empty())));
+            let gap = " ".repeat(room.saturating_sub(name.width()));
+            let style = if selected {
+                Style::default().fg(accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(popup_fg)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} {name}{gap}", if selected { marker } else { " " }),
+                    style,
                 ),
-                if selected {
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(popup_fg)
-                },
-            ));
+                Span::styled(badge, if selected { style } else { dim }),
+            ]));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(hint));
+        if show_hint {
+            let hint = if hint.width() <= width {
+                hint
+            } else if provider.is_some() {
+                "Enter 切换 · Esc 返回"
+            } else {
+                "Enter 查看 · Esc 关闭"
+            };
+            lines.push(Line::styled(clip_columns(hint, width), dim));
+        }
         frame.render_widget(
-            Paragraph::new(lines)
-                .block(
-                    Block::default()
-                        .title(clip_columns(&title, width))
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(accent)),
-                )
-                .style(Style::default().bg(popup_bg).fg(popup_fg)),
-            popup,
+            Paragraph::new(lines).style(Style::default().bg(popup_bg).fg(popup_fg)),
+            inner,
         );
     }
     if let Some(approval) = &mut app.approval {
@@ -2785,6 +2842,30 @@ mod tests {
             context_usage: None,
             approval: None,
         };
+        // A short provider list should not leave unused rows below the controls.
+        app.config.providers.push(provider("third", "m3"));
+        app.config.providers[1].name = "中文服务商".into();
+        app.config.providers[1].models = vec!["m".into(); 10];
+        let mut preview = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = preview.draw(|f| draw(f, &mut app)).unwrap();
+        let popup = centered(46, 8, frame.area);
+        assert_eq!(frame.buffer[(popup.x, popup.y)].symbol(), "╭");
+        assert_eq!(
+            frame.buffer[(popup.right() - 1, popup.bottom() - 1)].symbol(),
+            "╯"
+        );
+        for y in popup.y + 3..popup.y + 6 {
+            assert_eq!(frame.buffer[(popup.right() - 4, y)].symbol(), "型");
+        }
+        let cursor = preview.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (popup.x + 8, popup.y + 1));
+        app.model_picker.as_mut().unwrap().query = "中文".repeat(30);
+        let mut small = Terminal::new(TestBackend::new(28, 8)).unwrap();
+        small.draw(|f| draw(f, &mut app)).unwrap();
+        let cursor = small.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (24, 2));
+        app.config = config.clone();
+        app.model_picker.as_mut().unwrap().query.clear();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let visible: String = terminal
