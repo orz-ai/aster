@@ -549,7 +549,7 @@ impl App {
                     let label = if fallback {
                         "保守压缩阈值，并非模型实际窗口"
                     } else {
-                        "配置或供应商提供的窗口"
+                        "配置、供应商或本会话保存的窗口"
                     };
                     let usage = match (input, output) {
                         (Some(i), Some(o)) => {
@@ -1762,11 +1762,12 @@ fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'st
     let context = match app.context_usage {
         Some((used, window, fallback, _, _, _)) => {
             let limit = window
-                .filter(|&n| !fallback && n > 0)
+                .filter(|&n| n > 0)
                 .map(|n| {
                     format!(
-                        "/{} ({:.0}%)",
+                        "/{} ({}{:.0}%)",
                         compact_tokens(n),
+                        if fallback { "本地预算 " } else { "" },
                         used as f64 * 100.0 / n as f64
                     )
                 })
@@ -2623,7 +2624,7 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k · ") && !wide.contains("/33k") && !wide.contains('%'));
+        assert!(wide.contains("~12k/33k (本地预算 38%) · "));
         app.context_usage.as_mut().unwrap().2 = false;
         assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
             .to_string()

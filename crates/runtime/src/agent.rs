@@ -126,6 +126,16 @@ impl CodingAgent {
         self.history = Default::default();
         self.reset_approvals();
     }
+    fn known_window(&self) -> Option<usize> {
+        self.context_window.or_else(|| {
+            let key = context_identity(
+                self.provider.as_ref(),
+                self.session.model_selection.as_ref(),
+            )?;
+            self.session.windows.get(&key).copied()
+        })
+    }
+
     pub fn set_context_window(&mut self, tokens: Option<usize>) {
         self.context_window = tokens.map(|n| n.max(1024));
         self.last_usage = None;
@@ -237,6 +247,20 @@ impl CodingAgent {
         cancel: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
         self.prepare_log()?;
+        if let (Some(n), Some(key)) = (
+            self.context_window,
+            context_identity(
+                self.provider.as_ref(),
+                self.session.model_selection.as_ref(),
+            ),
+        ) {
+            if self.session.windows.get(&key) != Some(&n) {
+                if let (Some(_), Some(path)) = (&self.session_dir, &self.session_path) {
+                    Session::append_window(path, &key, n)?;
+                }
+                self.session.windows.insert(key, n);
+            }
+        }
         if let (Some(path), Some(selection)) = (&self.session_path, &self.session.model_selection) {
             if self.session_dir.is_some() {
                 Session::append_selection(path, selection)?;
@@ -462,10 +486,11 @@ impl CodingAgent {
     }
 
     fn emit_context_usage(&self, estimate: usize) {
+        let window = self.known_window();
         (self.on_event)(AgentEvent::ContextUsage {
             estimated_tokens: estimate,
-            window: Some(self.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW)),
-            window_is_fallback: self.context_window.is_none(),
+            window: Some(window.unwrap_or(FALLBACK_CONTEXT_WINDOW)),
+            window_is_fallback: window.is_none(),
             last_input_tokens: self.last_usage.map(|(_, usage)| usage.input_tokens),
             last_output_tokens: self.last_usage.map(|(_, usage)| usage.output_tokens),
             compacted: self.context_summary.is_some(),
@@ -495,7 +520,7 @@ impl CodingAgent {
             self.restore_usage(&messages, definitions);
         }
         let estimate = self.projected_context(&messages, definitions);
-        let effective_window = self.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW);
+        let effective_window = self.known_window().unwrap_or(FALLBACK_CONTEXT_WINDOW);
         if force || estimate >= effective_window.saturating_mul(3) / 4 {
             // Summaries only replace complete earlier turns. Never separate a
             // tool call from its result or summarize the current turn.
@@ -1757,6 +1782,7 @@ mod tests {
             None,
             vec![],
         );
+        original.set_context_window(Some(128000));
         original.turn("hello").await.unwrap();
         original.turn("again").await.unwrap();
         let path = original.session_path().unwrap().to_owned();
@@ -1768,7 +1794,13 @@ mod tests {
             Some(path.clone()),
             vec![],
         );
-        resumed.set_context_window(Some(128000));
+        assert_eq!(resumed.known_window(), Some(128000));
+        resumed.set_context_window(Some(64000));
+        assert_eq!(resumed.known_window(), Some(64000));
+        resumed.set_context_window(None);
+        resumed.session.model_selection = Some(serde_json::json!("other"));
+        assert_eq!(resumed.known_window(), None);
+        resumed.session.model_selection = None;
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         resumed.set_event_handler(Arc::new(move |e| sink.lock().unwrap().push(e)));
