@@ -2605,7 +2605,7 @@ mod tests {
             connect_picker: None,
             cancel_turn: None,
             approval: None,
-            context_usage: Some((12_345, Some(32_768), true, Some(4567), Some(890), true)),
+            context_usage: Some((12_345, Some(128_000), true, Some(4567), Some(890), true)),
         };
         for width in 1..=120 {
             let line = footer_line(&app, width, Color::Cyan, Color::Gray);
@@ -2624,11 +2624,11 @@ mod tests {
             }
         }
         let wide = footer_line(&app, 120, Color::Cyan, Color::Gray).to_string();
-        assert!(wide.contains("~12k/33k (本地预算 38%) · "));
+        assert!(wide.contains("~12k/128k (本地预算 10%) · "));
         app.context_usage.as_mut().unwrap().2 = false;
         assert!(footer_line(&app, 120, Color::Cyan, Color::Gray)
             .to_string()
-            .contains("~12k/33k (38%) · "));
+            .contains("~12k/128k (10%) · "));
         app.context_usage.as_mut().unwrap().2 = true;
         assert!(wide.contains("模型👩‍💻-very-long-name-for-testing"));
         assert!(!wide.contains("/status"));
@@ -2654,7 +2654,7 @@ mod tests {
         let details = &app.messages.last().unwrap().text;
         assert!(details.contains(model));
         assert!(details.contains("12345"));
-        assert!(details.contains("32768"));
+        assert!(details.contains("128000"));
         assert!(details.contains("保守压缩阈值"));
         assert!(details.contains("4567"));
         assert!(details.contains("890"));

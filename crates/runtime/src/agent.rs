@@ -19,7 +19,7 @@ use crate::FileAccess;
 pub use domain::AgentEventHandler;
 
 /// A compaction threshold for unknown models, not a claim about their context limit.
-const FALLBACK_CONTEXT_WINDOW: usize = 32_768;
+const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalPolicy {
@@ -1853,7 +1853,7 @@ mod tests {
             e,
             AgentEvent::ContextUsage {
                 estimated_tokens: 1284,
-                window: Some(FALLBACK_CONTEXT_WINDOW),
+                window: Some(128_000),
                 window_is_fallback: true,
                 last_input_tokens: Some(1234),
                 last_output_tokens: Some(50),
@@ -1878,7 +1878,7 @@ mod tests {
             requests: Mutex::new(Vec::new()),
         });
         let mut session = Session::new(std::env::current_dir().unwrap());
-        for _ in 0..4 {
+        for _ in 0..16 {
             session.messages.push(Message::User {
                 text: "x".repeat(30_000),
             });
@@ -2081,7 +2081,7 @@ mod tests {
         let mut session = overflow_session();
         session.cwd = dir.clone();
         let cut = 2;
-        let text = format!("BEGIN {} END", "旧摘要".repeat(12000));
+        let text = format!("BEGIN {} END", "旧摘要".repeat(48000));
         session.context_summary = Some(ContextSummary {
             version: 1,
             cut,
@@ -2095,7 +2095,7 @@ mod tests {
         });
         session.messages.push(Message::Assistant {
             content: vec![ContentBlock::Text {
-                text: "large output ".repeat(12000),
+                text: "large output ".repeat(48000),
             }],
         });
         let path = dir.join("saved.jsonl");
