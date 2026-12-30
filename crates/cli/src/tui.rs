@@ -93,13 +93,53 @@ struct ProviderForm {
     clear_key: bool,
     error: Option<String>,
 }
+#[derive(Default)]
 struct ModelPicker {
+    provider_id: Option<String>,
+    provider_query: String,
     items: Vec<(String, Selection)>,
     selected: usize,
     query: String,
     feedback: Option<String>,
 }
 impl ModelPicker {
+    fn providers<'a>(&self, config: &'a Config) -> Vec<&'a Provider> {
+        let query = self.query.to_lowercase();
+        config
+            .providers
+            .iter()
+            .filter(|p| p.name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn enter_provider(&mut self, config: &Config) {
+        let Some(provider) = self.providers(config).get(self.selected).copied() else {
+            return;
+        };
+        self.provider_id = Some(provider.id.clone());
+        self.provider_query = std::mem::take(&mut self.query);
+        self.items = model_items(provider);
+        self.selected = 0;
+        self.feedback = None;
+    }
+
+    fn back(&mut self, config: &Config) {
+        let id = self.provider_id.take();
+        self.query = std::mem::take(&mut self.provider_query);
+        self.selected = self
+            .providers(config)
+            .iter()
+            .position(|p| Some(&p.id) == id.as_ref())
+            .unwrap_or(0);
+        self.items.clear();
+        self.feedback = None;
+    }
+
+    fn current_provider<'a>(&self, config: &'a Config) -> Option<&'a Provider> {
+        let id = self.provider_id.as_ref()?;
+        config.providers.iter().find(|p| &p.id == id)
+    }
+
     fn filtered(&self) -> Vec<&(String, Selection)> {
         let query = self.query.to_lowercase();
         self.items
@@ -107,7 +147,6 @@ impl ModelPicker {
             .filter(|(name, selection)| {
                 name.to_lowercase().contains(&query)
                     || selection.model.to_lowercase().contains(&query)
-                    || selection.provider_id.to_lowercase().contains(&query)
             })
             .collect()
     }
@@ -127,25 +166,22 @@ fn provider_form_models(raw: &str, previous: Option<&Provider>) -> Vec<String> {
     }
 }
 
-fn model_items(config: &Config) -> Vec<(String, Selection)> {
-    config
-        .providers
+fn model_items(p: &Provider) -> Vec<(String, Selection)> {
+    p.models
         .iter()
-        .flat_map(|p| {
-            p.models.iter().map(move |m| {
-                let label = p
-                    .model_labels
-                    .get(m)
-                    .filter(|label| *label != m)
-                    .map_or_else(|| m.clone(), |label| format!("{label} ({m})"));
-                (
-                    format!("{} / {}", p.name, label),
-                    Selection {
-                        provider_id: p.id.clone(),
-                        model: m.clone(),
-                    },
-                )
-            })
+        .map(move |m| {
+            let label = p
+                .model_labels
+                .get(m)
+                .filter(|label| *label != m)
+                .map_or_else(|| m.clone(), |label| format!("{label} ({m})"));
+            (
+                label,
+                Selection {
+                    provider_id: p.id.clone(),
+                    model: m.clone(),
+                },
+            )
         })
         .collect()
 }
@@ -662,11 +698,10 @@ impl App {
         let Some(picker) = &mut self.model_picker else {
             return Ok(());
         };
-        let provider = picker
-            .filtered()
-            .get(picker.selected)
-            .map(|(_, selection)| selection.provider_id.clone());
-        sender.send(Command::RefreshModels(provider))?;
+        let Some(provider) = picker.current_provider(&self.config) else {
+            return Ok(());
+        };
+        sender.send(Command::RefreshModels(Some(provider.id.clone())))?;
         picker.feedback = Some("正在刷新服务商…".into());
         self.busy = true;
         Ok(())
@@ -728,10 +763,8 @@ impl App {
                 Err(error) => Some(format!("读取最新配置失败，显示已有列表: {error:#}")),
             };
             self.model_picker = Some(ModelPicker {
-                items: model_items(&self.config),
-                selected: 0,
-                query: String::new(),
                 feedback,
+                ..Default::default()
             });
         } else if prompt == "/providers" {
             match Config::load() {
@@ -834,7 +867,7 @@ impl App {
                                 "ChatGPT 登录成功，当前模型: {model}。输入 /models 可切换。"
                             ));
                         } else if let Some(warning) = warning {
-                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后在 /models 中按 Ctrl+R。"));
+                            self.warning(format!("ChatGPT 授权成功，账号已保存；获取模型列表失败: {warning}\n请检查到 api.openai.com 的网络，恢复后在 /models 中选中 ChatGPT，按 Enter 后再按 Ctrl+R。"));
                         }
                     }
                     Err(error) => self.error(format!("ChatGPT 登录失败: {error}")),
@@ -849,17 +882,25 @@ impl App {
                     Ok((config, message)) => {
                         self.config = config;
                         if let Some(picker) = &mut self.model_picker {
+                            if picker.provider_id.is_none() {
+                                return;
+                            }
+                            let Some(provider) = picker.current_provider(&self.config) else {
+                                picker.back(&self.config);
+                                return;
+                            };
                             let selected = picker
                                 .filtered()
                                 .get(picker.selected)
                                 .map(|(_, selection)| selection.clone());
-                            picker.items = model_items(&self.config);
+                            picker.items = model_items(provider);
                             picker.selected = selected
                                 .and_then(|wanted| {
                                     picker.filtered().iter().position(|(_, s)| *s == wanted)
                                 })
                                 .unwrap_or(0);
-                            picker.feedback = Some(message.clone());
+                            picker.feedback = Some(message);
+                            return;
                         }
                         if let Some(picker) = &mut self.provider_picker {
                             picker.selected = picker.selected.min(self.config.providers.len() + 1);
@@ -873,6 +914,7 @@ impl App {
                     Err(error) => {
                         if let Some(picker) = &mut self.model_picker {
                             picker.feedback = Some(format!("刷新失败: {error}"));
+                            return;
                         }
                         if let Some(picker) = &mut self.provider_picker {
                             picker.feedback = Some(format!("刷新失败: {error}"));
@@ -1496,7 +1538,15 @@ pub fn interactive(
                 }
                 if let Some(picker) = &mut app.model_picker {
                     match key.code {
+                        KeyCode::Esc if picker.provider_id.is_some() => picker.back(&app.config),
                         KeyCode::Esc => app.model_picker = None,
+                        KeyCode::Enter if picker.provider_id.is_none() && !app.busy => {
+                            picker.enter_provider(&app.config)
+                        }
+                        KeyCode::Down if picker.provider_id.is_none() => {
+                            picker.selected = (picker.selected + 1)
+                                .min(picker.providers(&app.config).len().saturating_sub(1))
+                        }
                         KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
                         KeyCode::Down => {
                             picker.selected =
@@ -1506,7 +1556,7 @@ pub fn interactive(
                             picker.query.pop();
                             picker.selected = 0;
                         }
-                        KeyCode::Char('D') if !app.busy => {
+                        KeyCode::Char('D') if !app.busy && picker.provider_id.is_some() => {
                             let selection = picker
                                 .filtered()
                                 .get(picker.selected)
@@ -2480,39 +2530,64 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if let Some(picker) = &app.model_picker {
         let popup = centered(76, 18, area);
         clear_popup(frame, popup);
-        let matches = picker.filtered();
-        let visible = popup.height.saturating_sub(6) as usize;
-        let start = picker.selected.saturating_add(1).saturating_sub(visible);
-        let mut lines = vec![
-            Line::from(format!("搜索: {}", picker.query)),
-            Line::from(
-                picker
-                    .feedback
-                    .clone()
-                    .unwrap_or_else(|| "Ctrl+R 刷新所选服务商".into()),
+        let provider = picker.current_provider(&app.config);
+        let width = popup.width.saturating_sub(2) as usize;
+        let (title, hint) = match provider {
+            Some(p) => (
+                format!(" 选择模型 · {} ", p.name),
+                "Enter 切换 · Ctrl+R 刷新 · Shift+D 默认 · Esc 返回",
             ),
-        ];
-        if matches.is_empty() {
-            lines.push(Line::from("没有匹配模型；可用 Ctrl+R 刷新"));
-        }
-        for (index, (name, selection)) in matches.iter().enumerate().skip(start).take(visible) {
-            let default = if app.config.default.as_ref() == Some(selection) {
-                " [默认]"
-            } else {
-                ""
-            };
-            lines.push(Line::styled(
-                format!(
-                    "{} {}{}",
-                    if index == picker.selected {
-                        marker
+            None => (
+                " 选择服务商 ".to_owned(),
+                "↑↓ 选择 · Enter 查看模型 · Esc 关闭",
+            ),
+        };
+        let rows: Vec<String> = if provider.is_some() {
+            picker
+                .filtered()
+                .into_iter()
+                .map(|(name, selection)| {
+                    if app.config.default.as_ref() == Some(selection) {
+                        format!("{name} [默认]")
                     } else {
-                        " "
-                    },
-                    name,
-                    default
+                        name.clone()
+                    }
+                })
+                .collect()
+        } else {
+            picker
+                .providers(&app.config)
+                .into_iter()
+                .map(|p| format!("{}  ·  {} 个模型", p.name, p.models.len()))
+                .collect()
+        };
+        let visible = popup.height.saturating_sub(6).max(1) as usize;
+        let start = (picker.selected + 1).saturating_sub(visible);
+        let mut lines = vec![
+            Line::from(clip_columns(&format!("搜索  {}", picker.query), width)),
+            Line::from(clip_columns(
+                picker.feedback.as_deref().unwrap_or(""),
+                width,
+            )),
+        ];
+        if rows.is_empty() {
+            let empty = if !picker.query.is_empty() {
+                "没有匹配项"
+            } else if provider.is_some() {
+                "暂无模型，按 Ctrl+R 获取"
+            } else {
+                "暂无服务商，请先用 /providers 添加"
+            };
+            lines.push(Line::from(empty));
+        }
+        for (index, name) in rows.iter().enumerate().skip(start).take(visible) {
+            let selected = index == picker.selected;
+            lines.push(Line::styled(
+                clip_columns(
+                    &format!("{} {name}", if selected { marker } else { " " }),
+                    width,
                 ),
-                if index == picker.selected {
+                if selected {
                     Style::default().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(popup_fg)
@@ -2520,14 +2595,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             ));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(
-            "Ctrl+R 刷新 · Enter 切换 · Shift+D 默认 · Esc 取消",
-        ));
+        lines.push(Line::from(hint));
         frame.render_widget(
             Paragraph::new(lines)
                 .block(
                     Block::default()
-                        .title(" 选择模型 ")
+                        .title(clip_columns(&title, width))
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(accent)),
                 )
@@ -2703,10 +2776,8 @@ mod tests {
             config: config.clone(),
             provider_form: None,
             model_picker: Some(ModelPicker {
-                items: model_items(&config),
                 selected: 1,
-                query: String::new(),
-                feedback: None,
+                ..Default::default()
             }),
             slash_selected: 0,
             provider_picker: None,
@@ -2723,18 +2794,33 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(visible.contains("Ctrl+R"));
+        assert!(visible.contains("Enter") && !visible.contains("Ctrl+R"));
+        let picker = app.model_picker.as_mut().unwrap();
+        assert_eq!(picker.providers(&config).len(), 2);
+        assert!(picker.filtered().is_empty());
+        picker.enter_provider(&config);
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.filtered()[0].1.model, "m2");
+        picker.back(&config);
+        assert_eq!(picker.selected, 1);
+        picker.query = "two".into();
+        picker.selected = 0;
+        picker.enter_provider(&config);
+        assert!(picker.query.is_empty());
+        picker.query = "no match".into();
+        assert!(picker.filtered().is_empty());
         let (sender, receiver) = mpsc::channel();
         app.refresh_selected_models(&sender).unwrap();
         assert!(
             matches!(receiver.try_recv().unwrap(), Command::RefreshModels(Some(id)) if id == "two")
         );
         assert!(app.busy);
+        app.model_picker.as_mut().unwrap().query.clear();
         let mut refreshed = config.clone();
         refreshed.providers[1].models.push("m3".into());
         app.receive(UiEvent::ModelsRefreshed(Ok((refreshed, "updated".into()))));
         let picker = app.model_picker.as_ref().unwrap();
-        assert_eq!(picker.filtered().len(), 3);
+        assert_eq!(picker.filtered().len(), 2);
         assert_eq!(picker.filtered()[picker.selected].1.model, "m2");
         assert_eq!(app.config.default, config.default);
         assert_eq!(app.model, "one / m1");
@@ -2744,7 +2830,7 @@ mod tests {
             .model_labels
             .insert("m2".into(), "Friendly name".into());
         let picker = app.model_picker.as_mut().unwrap();
-        picker.items = model_items(&app.config);
+        picker.items = model_items(&app.config.providers[1]);
         picker.query = "m2".into();
         assert_eq!(picker.filtered().len(), 1);
         assert!(picker.filtered()[0].0.contains("Friendly name (m2)"));
@@ -2758,6 +2844,24 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("network unavailable"));
+        let picker = app.model_picker.as_mut().unwrap();
+        picker.back(&app.config);
+        assert_eq!(picker.query, "two");
+        assert_eq!(picker.providers(&app.config).len(), 1);
+        app.config.providers[1].models.clear();
+        picker.enter_provider(&app.config);
+        assert!(picker.items.is_empty());
+        app.refresh_selected_models(&sender).unwrap();
+        assert!(
+            matches!(receiver.try_recv().unwrap(),Command::RefreshModels(Some(id)) if id=="two")
+        );
+        app.receive(UiEvent::ModelsRefreshed(Ok((
+            config.clone(),
+            "updated".into(),
+        ))));
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.filtered().len(), 1);
+        assert_eq!(picker.filtered()[0].1.provider_id, "two");
         app.model_picker = None;
         app.provider_picker = Some(ProviderPicker::default());
         app.provider_key(KeyCode::Down, &sender).unwrap();
