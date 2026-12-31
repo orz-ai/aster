@@ -227,6 +227,10 @@ Agent 可以使用 `update_plan` 创建和更新计划。步骤状态包括待�
 
 输入 `/copy` 打开上一条助手回复的 Markdown 原文。用 ↑↓ 按原文行移动，按住 Shift 配合 ↑↓ 或 PageUp/PageDown 扩展选区，可跨屏选择。Ctrl+A 全选，Enter 复制，Esc 关闭。鼠标滚轮可移动，终端支持时 Shift+滚轮可扩展选区。Linux 需要 `wl-copy`、`xclip` 或 `xsel`，macOS 使用 `pbcopy`，Windows 使用 PowerShell。剪贴板不可用时会显示失败原因。终端自带的鼠标选取快捷键仍可使用。
 
+### 工具输出
+
+在执行记录中展开工具调用，可以查看输出和耗时。前台命令在当前界面最多保留 1 MiB，超过时明确标记截断。发送给模型及写入会话历史的内容限制为 100 KB，因此超出部分仅在当前界面打开期间可见。工具输出可能包含敏感数据，不会自动脱敏。
+
 ### 后台任务
 
 Agent 可通过 `bash` 的 `background: true` 启动受管理进程，与普通命令使用同样的审批。`timeout_seconds` 默认 3600 秒，最多 86400 秒。Agent 可以用 `task_list`、`task_output`、`task_input`、`task_stop` 管理任务，其中写入输入需要审批。标准输入是管道，要求交互终端（TTY）的程序暂不支持。

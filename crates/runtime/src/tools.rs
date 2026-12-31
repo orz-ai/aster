@@ -465,7 +465,7 @@ async fn collect_output(
                     continue
                 }
             };
-            let keep = chunk.len().min(100_001usize.saturating_sub(dest.len()));
+            let keep = chunk.len().min(1_048_577usize.saturating_sub(dest.len()));
             dest.extend_from_slice(&chunk[..keep]);
             if preview.is_some() {
                 tail.extend_from_slice(chunk);
@@ -495,13 +495,13 @@ fn format_output(output: std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if text.len() > 100_000 {
-        let mut end = 100_000;
+    if text.len() > 1_048_576 {
+        let mut end = 1_048_576;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         text.truncate(end);
-        text.push_str("\n[output truncated]");
+        text.push_str("\n[output truncated at 1 MiB]");
     }
     text
 }
@@ -509,6 +509,28 @@ fn format_output(output: std::process::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_beyond_model_limit_is_available_to_interface() {
+        let dir = std::env::temp_dir().join(format!("aster-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let access = FileAccess::new(&dir, &[], &[]).unwrap();
+        let (_, mut cancel) = tokio::sync::watch::channel(false);
+        let result = execute_with_timeout(
+            &access,
+            &dir,
+            "bash",
+            &json!({"command":"head -c 120000 /dev/zero | tr '\\000' x; printf DONE"}),
+            &mut cancel,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.len() > 120000 && result.ends_with("DONE"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn previews_both_pipes_before_command_can_finish() {

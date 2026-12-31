@@ -1047,17 +1047,18 @@ impl App {
             UiEvent::ToolPreview(text) => self.work.preview = text,
             UiEvent::ToolStart { name, arguments } => {
                 self.work.preview.clear();
+                self.work.tool_start(self.messages.len());
                 self.messages.push(work::call(&name, &arguments))
             }
             UiEvent::ToolEnd { error, output } => {
                 self.work.preview.clear();
-                if let Some(m) = self
+                if let Some(index) = self
                     .messages
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.role == Role::Tool && !m.text.contains('\n'))
+                    .iter()
+                    .rposition(|m| m.role == Role::Tool && !m.text.contains('\n'))
                 {
-                    work::complete(m, error, &output);
+                    self.work.tool_finish(index);
+                    work::complete(&mut self.messages[index], error, &output);
                 }
             }
             UiEvent::Finished(result) => {

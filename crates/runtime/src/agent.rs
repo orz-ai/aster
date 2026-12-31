@@ -1153,6 +1153,16 @@ impl CodingAgent {
                     error,
                     output: output.clone(),
                 });
+                // Keep model context and persisted history bounded independently of the live UI.
+                let output = if name == "bash" && output.len() > 100_000 {
+                    let mut end = 100_000;
+                    while !output.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}\n[Model and session history output truncated at 100 KB; expanded output is only available until this session is reopened.]",&output[..end])
+                } else {
+                    output
+                };
                 self.record_message(Message::ToolResult {
                     result: ToolResult {
                         call_id: id.clone(),

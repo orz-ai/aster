@@ -226,6 +226,10 @@ The agent can create and update a plan with `update_plan`. Each step is pending,
 
 Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
 
+### Tool output
+
+Expand a tool call in the execution record to inspect its output and elapsed time. Live foreground command output is kept up to 1 MiB and marked when truncated. The model and saved history receive up to 100 KB, so output beyond that limit is available only while the current interface remains open. Tool output may contain sensitive data and is not redacted.
+
 ### Background tasks
 
 Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. The tools write to a pipe, not a terminal, so programs requiring a TTY are not supported.
