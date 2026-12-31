@@ -15,6 +15,10 @@ pub(crate) fn shell_description() -> &'static str {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        definition("task_list","List managed tasks in this session.",json!({"type":"object","properties":{},"additionalProperties":false})),
+        definition("task_output","Read managed task output and status.",json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false})),
+        definition("task_input","Write exact text to managed task stdin, or close stdin when text omitted. Requires approval.",json!({"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"}},"required":["id"],"additionalProperties":false})),
+        definition("task_stop","Stop a managed task.",json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false})),
         definition("glob","Find files by glob relative to path (default .). Use **/*.rs for recursive paths. Continue with next_offset as offset.",
         json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["pattern"],"additionalProperties":false})),
         definition("grep","Search UTF-8 files for a Rust regex, optionally filtered by glob. Returns paths and 1-based lines. Continue with next_offset as offset.",
@@ -44,10 +48,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
         definition(
             "bash",
             &format!(
-                "Run a shell command in the working directory using {}.",
+                "Run a shell command in the working directory using {}. Set background=true to start a managed task with interactive stdin.",
                 shell_description()
             ),
-            json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400}},"required":["command"],"additionalProperties":false}),
         ),
     ]
 }
@@ -386,7 +390,7 @@ async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 #[cfg(unix)]
-async fn terminate_process_tree(pid: u32) -> Result<()> {
+pub(crate) async fn terminate_process_tree(pid: u32) -> Result<()> {
     let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     if result == 0 {
         Ok(())
@@ -401,7 +405,7 @@ async fn terminate_process_tree(pid: u32) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn terminate_process_tree(pid: u32) -> Result<()> {
+pub(crate) async fn terminate_process_tree(pid: u32) -> Result<()> {
     let mut command = tokio::process::Command::new("taskkill.exe");
     command
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -421,7 +425,7 @@ async fn terminate_process_tree(pid: u32) -> Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn terminate_process_tree(_: u32) -> Result<()> {
+pub(crate) async fn terminate_process_tree(_: u32) -> Result<()> {
     bail!("process-tree cleanup unsupported on this platform")
 }
 

@@ -55,6 +55,7 @@ pub type ApprovalHandler = Arc<
 
 /// Coordinates model requests, tool calls, and session persistence for a conversation.
 pub struct CodingAgent {
+    tasks: crate::tasks::Tasks,
     provider: Arc<dyn ModelProvider>,
     pub session: Session,
     session_dir: Option<PathBuf>,
@@ -87,6 +88,7 @@ impl CodingAgent {
         let context_summary = restored_summary(&session, provider.as_ref());
         let summary_model = context_identity(provider.as_ref(), session.model_selection.as_ref());
         Self {
+            tasks: Default::default(),
             provider,
             session,
             session_dir,
@@ -217,7 +219,11 @@ impl CodingAgent {
         Ok(summary)
     }
 
+    pub fn tasks(&mut self) -> &mut crate::tasks::Tasks {
+        &mut self.tasks
+    }
     pub fn clear(&mut self) {
+        self.tasks.stop_all();
         self.context_summary = None;
         self.summary_model = None;
         self.last_usage = None;
@@ -237,6 +243,7 @@ impl CodingAgent {
 
     pub fn switch_session(&mut self, path: &Path) -> Result<()> {
         let session = Session::load(path)?;
+        self.tasks.stop_all();
         self.context_summary = restored_summary(&session, self.provider.as_ref());
         self.summary_model =
             context_identity(self.provider.as_ref(), session.model_selection.as_ref());
@@ -911,7 +918,8 @@ impl CodingAgent {
                         } else {
                             let access = access.unwrap().clone();
                             let change = check.unwrap();
-                            let needs_approval = change.is_some() || name == "bash";
+                            let needs_approval =
+                                change.is_some() || name == "bash" || name == "task_input";
                             let mut key = (name.clone(), serde_json::to_string(&args)?);
                             if let Some(plan) = &change {
                                 key.1.push_str(&plan.fingerprint());
@@ -973,6 +981,31 @@ impl CodingAgent {
                                         }
                                         result
                                     }
+                                } else if name == "bash"
+                                    && args["background"].as_bool() == Some(true)
+                                {
+                                    let command =
+                                        args["command"].as_str().context("missing command")?;
+                                    let timeout = args["timeout_seconds"]
+                                        .as_u64()
+                                        .unwrap_or(3600)
+                                        .clamp(1, 86400);
+                                    self.tasks.start(&self.session.cwd, command, timeout)
+                                } else if name == "task_list" {
+                                    Ok(self.tasks.list())
+                                } else if name == "task_output" {
+                                    self.tasks
+                                        .output(args["id"].as_u64().context("missing task id")?)
+                                } else if name == "task_stop" {
+                                    self.tasks
+                                        .stop(args["id"].as_u64().context("missing task id")?)
+                                } else if name == "task_input" {
+                                    self.tasks
+                                        .input(
+                                            args["id"].as_u64().context("missing task id")?,
+                                            args["text"].as_str(),
+                                        )
+                                        .await
                                 } else {
                                     tools::execute_cancellable(
                                         &access,

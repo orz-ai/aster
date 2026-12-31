@@ -239,7 +239,12 @@ fn run_agent(cli: Cli) -> Result<()> {
     if one_shot {
         runtime.block_on(async {
             let mut agent = agent;
-            agent.turn(&prompt).await
+            let result = agent.turn(&prompt).await;
+            let report = agent.tasks().shutdown().await;
+            if report != "暂无任务" {
+                eprintln!("{report}");
+            }
+            result
         })
     } else {
         tui::interactive(
@@ -271,6 +276,10 @@ fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String
                 "edit".into(),
                 "apply_patch".into(),
                 "bash".into(),
+                "task_list".into(),
+                "task_output".into(),
+                "task_input".into(),
+                "task_stop".into(),
             ]
         }
     });
@@ -283,6 +292,10 @@ fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String
             "edit",
             "apply_patch",
             "bash",
+            "task_list",
+            "task_output",
+            "task_input",
+            "task_stop",
             "delete",
         ]
         .contains(&tool.as_str())
