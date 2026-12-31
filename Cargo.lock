@@ -840,6 +840,7 @@ dependencies = [
  "domain",
  "dotenvy",
  "fs2",
+ "globset",
  "keyring",
  "pulldown-cmark",
  "ratatui",

@@ -18,7 +18,7 @@ struct Search<'a> {
 }
 
 impl FileAccess {
-    pub(crate) fn search(
+    pub fn search(
         &self,
         cwd: &Path,
         grep: bool,

@@ -29,6 +29,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
+    ContextResults(uuid::Uuid, String, Result<Vec<(String, bool)>, String>),
+    ContextSelected(uuid::Uuid, Result<Vec<(String, String)>, String>),
     PlanUpdated(domain::Plan),
     ContextCompacting(bool),
     InstructionSources(Vec<String>),
@@ -209,6 +211,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/context", "选择文件或目录上下文"),
     ("/copy", "复制或选择上一条回复"),
     ("/plan", "查看任务计划"),
     ("/tasks", "查看和管理后台任务"),
@@ -250,6 +253,35 @@ struct Message {
     text: String,
 }
 
+struct ContextPicker {
+    id: uuid::Uuid,
+    query: String,
+    results: Vec<(String, bool)>,
+    selected: usize,
+    last_query: Option<String>,
+    changed: std::time::Instant,
+    searching: bool,
+    adding: bool,
+    show_selected: bool,
+    feedback: String,
+}
+impl ContextPicker {
+    fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            last_query: None,
+            changed: std::time::Instant::now(),
+            searching: false,
+            adding: false,
+            show_selected: false,
+            feedback: "正在搜索…".into(),
+        }
+    }
+}
+
 struct CopySelection {
     text: String,
     anchor: usize,
@@ -279,6 +311,9 @@ impl CopySelection {
 }
 
 struct App {
+    context_access: Option<runtime::FileAccess>,
+    context_refs: Vec<(String, String)>,
+    context_picker: Option<ContextPicker>,
     copy_selection: Option<CopySelection>,
     work: work::Work,
     model: String,          // 当前使用的模型名，如 "gpt-4o"
@@ -395,6 +430,7 @@ impl App {
 
     fn modal_open(&self) -> bool {
         self.approval.is_some()
+            || self.context_picker.is_some()
             || self.copy_selection.is_some()
             || self.status_scroll.is_some()
             || self.help
@@ -425,6 +461,9 @@ impl App {
             plan,
             compacting: false,
             busy: false,
+            context_access: agent.file_access(),
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -775,6 +814,10 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if prompt == "/context" {
+            self.context_picker = Some(ContextPicker::new());
+            return Ok(false);
+        }
         if prompt == "/plan" {
             let text = self
                 .plan
@@ -822,6 +865,7 @@ impl App {
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
             self.plan = None;
+            self.context_refs.clear();
             self.work = Default::default();
             self.messages.clear();
             self.context_usage = None;
@@ -883,13 +927,57 @@ impl App {
         } else if prompt.starts_with('/') {
             self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
+            let mut sent = prompt.clone();
+            if !self.context_refs.is_empty() {
+                let Some(access) = &self.context_access else {
+                    self.error("文件访问配置不可用".into());
+                    self.input = prompt;
+                    self.cursor = self.input.len();
+                    return Ok(false);
+                };
+                for (path, original) in &self.context_refs {
+                    let content = match access.read(std::path::Path::new(&self.cwd), path) {
+                        Ok(content) if &content == original => content,
+                        Ok(_) => {
+                            self.error(format!("文件已变化，请重新选择：{path}"));
+                            self.input = prompt;
+                            self.cursor = self.input.len();
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            self.error(format!("无法读取上下文：{error:#}"));
+                            self.input = prompt;
+                            self.cursor = self.input.len();
+                            return Ok(false);
+                        }
+                    };
+                    sent.push_str(&format!(
+                        "\n\nFile: {path}\nJSON-encoded file contents: {}",
+                        serde_json::to_string(&content)?
+                    ));
+                }
+            }
             self.work.begin(self.messages.len());
+            let display = if self.context_refs.is_empty() {
+                prompt.clone()
+            } else {
+                format!(
+                    "{}\n已选上下文：{}",
+                    prompt,
+                    self.context_refs
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             self.messages.push(Message {
                 role: Role::User,
-                text: prompt.clone(),
+                text: display,
             });
             let (cancel, receiver) = tokio::sync::watch::channel(false);
-            sender.send(Command::Run(prompt, receiver))?;
+            sender.send(Command::Run(sent, receiver))?;
+            self.context_refs.clear();
             self.cancel_turn = Some(cancel);
             self.busy = true;
         }
@@ -898,6 +986,52 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::ContextResults(id, query, result) => {
+                if let Some(p) = &mut self.context_picker {
+                    if p.id != id {
+                        return;
+                    }
+                    p.searching = false;
+                    if p.query == query {
+                        match result {
+                            Ok(items) => {
+                                p.results = items;
+                                p.selected = 0;
+                                p.feedback =
+                                    "Enter 添加 · Tab 查看已选 · Esc 返回（最多显示 200 项）".into()
+                            }
+                            Err(e) => p.feedback = format!("搜索失败：{e}"),
+                        }
+                    }
+                }
+            }
+            UiEvent::ContextSelected(id, result) => {
+                if let Some(p) = &mut self.context_picker {
+                    if p.id != id {
+                        return;
+                    }
+                    p.adding = false;
+                    match result {
+                        Ok(items) => {
+                            let mut merged = self.context_refs.clone();
+                            for (path, text) in items {
+                                if !merged.iter().any(|(p, _)| p == &path) {
+                                    merged.push((path, text));
+                                }
+                            }
+                            if merged.len() > 20
+                                || merged.iter().map(|(_, s)| s.len()).sum::<usize>() > 200_000
+                            {
+                                p.feedback = "最多选择 20 个文件、共 200 KB".into()
+                            } else {
+                                self.context_refs = merged;
+                                p.feedback = "已添加，可继续选择".into()
+                            }
+                        }
+                        Err(error) => p.feedback = format!("选择失败：{error}"),
+                    }
+                }
+            }
             UiEvent::PlanUpdated(plan) => {
                 self.status(format_plan(&plan));
                 self.plan = Some(plan);
@@ -914,6 +1048,7 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok((path, session)) => {
+                        self.context_refs.clear();
                         self.plan = session.plan.clone();
                         self.session_id = session.id.to_string();
                         self.cwd = session.cwd.display().to_string();
@@ -1282,6 +1417,7 @@ pub fn interactive(
     }
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
+    let context_events = event_tx.clone();
     agent.set_ui(event_tx.clone());
     agent.refresh_context();
     let approval_events = event_tx.clone();
@@ -1476,6 +1612,26 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
+        if let (Some(picker), Some(access)) = (&mut app.context_picker, &app.context_access) {
+            if !picker.searching
+                && picker.last_query.as_ref() != Some(&picker.query)
+                && picker.changed.elapsed() >= Duration::from_millis(250)
+            {
+                picker.searching = true;
+                picker.last_query = Some(picker.query.clone());
+                picker.feedback = "正在搜索…".into();
+                let query = picker.query.clone();
+                let id = picker.id;
+                let cwd = PathBuf::from(&app.cwd);
+                let access = access.clone();
+                let sender = context_events.clone();
+                std::thread::spawn(move || {
+                    let result =
+                        crate::context::search(&access, &cwd, &query).map_err(|e| format!("{e:#}"));
+                    let _ = sender.send(UiEvent::ContextResults(id, query, result));
+                });
+            }
+        }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
         // Invalidate stale terminal cells at the edges of wide glyphs on dismissal.
         let dismissed = dialog_visible && !app.modal_open();
@@ -1495,7 +1651,8 @@ pub fn interactive(
         }
         match event::read()? {
             Event::Paste(_)
-                if app.copy_selection.is_some()
+                if app.context_picker.is_some()
+                    || app.copy_selection.is_some()
                     || app.approval.is_some()
                     || app.status_scroll.is_some()
                     || app.provider_picker.is_some() => {}
@@ -1525,6 +1682,75 @@ pub fn interactive(
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
                     break;
+                }
+                if let Some(p) = &mut app.context_picker {
+                    match key.code {
+                        KeyCode::Esc => app.context_picker = None,
+                        KeyCode::Tab => {
+                            p.show_selected = !p.show_selected;
+                            p.selected = 0;
+                        }
+                        KeyCode::Up => p.selected = p.selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            let count = if p.show_selected {
+                                app.context_refs.len()
+                            } else {
+                                p.results.len()
+                            };
+                            p.selected = (p.selected + 1).min(count.saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            p.query.pop();
+                            p.results.clear();
+                            p.selected = 0;
+                            p.changed = std::time::Instant::now();
+                        }
+                        KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.context_refs.clear();
+                            p.feedback = "已清空所选文件".into();
+                        }
+                        KeyCode::Enter if p.show_selected => {
+                            if p.selected < app.context_refs.len() {
+                                app.context_refs.remove(p.selected);
+                                p.selected =
+                                    p.selected.min(app.context_refs.len().saturating_sub(1));
+                                p.feedback = "已移除文件".into();
+                            }
+                        }
+                        KeyCode::Enter if !p.adding => {
+                            if let Some((path, is_dir)) = p.results.get(p.selected).cloned() {
+                                if !is_dir && app.context_refs.iter().any(|(name, _)| name == &path)
+                                {
+                                    app.context_refs.retain(|(name, _)| name != &path);
+                                    p.feedback = "已移除".into();
+                                } else if let Some(access) = app.context_access.clone() {
+                                    p.adding = true;
+                                    let id = p.id;
+                                    p.feedback = "正在检查文件…".into();
+                                    let cwd = PathBuf::from(&app.cwd);
+                                    let sender = context_events.clone();
+                                    std::thread::spawn(move || {
+                                        let result =
+                                            crate::context::expand(&access, &cwd, &path, is_dir)
+                                                .map_err(|e| format!("{e:#}"));
+                                        let _ = sender.send(UiEvent::ContextSelected(id, result));
+                                    });
+                                }
+                            }
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            p.query.push(ch);
+                            p.results.clear();
+                            p.selected = 0;
+                            p.changed = std::time::Instant::now();
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
                 if let Some(selection) = &mut app.copy_selection {
                     let extend = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1841,6 +2067,14 @@ pub fn interactive(
                             break;
                         }
                     }
+                    KeyCode::Char('@')
+                        if app.input[..app.cursor]
+                            .chars()
+                            .last()
+                            .is_none_or(char::is_whitespace) =>
+                    {
+                        app.context_picker = Some(ContextPicker::new());
+                    }
                     KeyCode::Char(ch)
                         if !key
                             .modifiers
@@ -1907,6 +2141,21 @@ fn is_newline_key(key: KeyEvent) -> bool {
 }
 
 fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if let Some(p) = &mut app.context_picker {
+        let count = if p.show_selected {
+            app.context_refs.len()
+        } else {
+            p.results.len()
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollUp => p.selected = p.selected.saturating_sub(3),
+            MouseEventKind::ScrollDown => {
+                p.selected = p.selected.saturating_add(3).min(count.saturating_sub(1))
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(selection) = &mut app.copy_selection {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -2355,9 +2604,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     }
     let editor = layout[2];
     let title = if app.busy {
-        " 消息 · 正在处理 "
+        " 消息 · 正在处理 ".to_owned()
+    } else if !app.context_refs.is_empty() {
+        format!(" 消息 · 已选 {} 个文件 ", app.context_refs.len())
     } else {
-        " 消息 "
+        " 消息 ".to_owned()
     };
     let input_block = Block::default()
         .borders(Borders::ALL)
@@ -2372,7 +2623,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             input_block
                 .clone()
                 .borders(sides | Borders::TOP)
-                .title(title),
+                .title(title.clone()),
             Rect::new(editor.x + 1, editor.y, editor.width - 2, 1),
         );
         frame.render_widget(
@@ -2415,6 +2666,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     frame.render_widget(Paragraph::new(rows), inner);
     if app.work.selected.is_none()
         && app.model_picker.is_none()
+        && app.context_picker.is_none()
         && app.copy_selection.is_none()
         && app.status_scroll.is_none()
         && app.provider_picker.is_none()
@@ -2494,6 +2746,88 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                     .style(Style::default().bg(popup_bg).fg(popup_fg)),
                 popup,
             );
+        }
+    }
+    if let Some(p) = &app.context_picker {
+        let popup = centered(76, 18, area);
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(" 选择上下文 ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let width = inner.width as usize;
+        let names = app
+            .context_refs
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut lines = vec![
+            Line::from(clip_columns(&format!("搜索文件名：{}", p.query), width)),
+            Line::from(clip_columns(
+                &format!("已选 {}：{}", app.context_refs.len(), names),
+                width,
+            )),
+        ];
+        let visible = inner.height.saturating_sub(4) as usize;
+        let start = p.selected.saturating_add(1).saturating_sub(visible);
+        if p.show_selected {
+            for (i, (path, text)) in app
+                .context_refs
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+            {
+                let label = format!(
+                    "{} {}  {} 字节",
+                    if i == p.selected { "›" } else { " " },
+                    path,
+                    text.len()
+                );
+                lines.push(Line::styled(
+                    clip_columns(&label, width),
+                    if i == p.selected {
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                ));
+            }
+            lines.push(Line::from(clip_columns(
+                "Enter 移除 · Tab 搜索 · Esc 返回",
+                width,
+            )));
+        } else {
+            for (i, (path, dir)) in p.results.iter().enumerate().skip(start).take(visible) {
+                let selected = app.context_refs.iter().any(|(name, _)| name == path);
+                let label = format!(
+                    "{} [{}] {}{}",
+                    if i == p.selected { "›" } else { " " },
+                    if selected { "✓" } else { " " },
+                    path,
+                    if *dir { "/" } else { "" }
+                );
+                lines.push(Line::styled(
+                    clip_columns(&label, width),
+                    if i == p.selected {
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                ));
+            }
+        }
+        lines.push(Line::from(clip_columns(&p.feedback, width)));
+        frame.render_widget(Paragraph::new(lines), inner);
+        if !p.show_selected && inner.width > 2 && inner.height > 0 {
+            let x = ("搜索文件名：".width() + p.query.width())
+                .min(inner.width.saturating_sub(1) as usize);
+            frame.set_cursor_position((inner.x + x as u16, inner.y));
         }
     }
     if let Some(selection) = &mut app.copy_selection {
@@ -2602,7 +2936,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/plan               查看任务计划\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/plan               查看任务计划\n/context            选择文件或目录\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(picker) = &app.provider_picker {
@@ -3092,6 +3426,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -3303,6 +3640,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -3435,6 +3775,33 @@ mod tests {
         assert!(details.contains("费用 未知"));
         assert!(details.contains("890"));
         assert!(details.contains("已压缩"));
+        let dir = std::env::temp_dir().join(format!("aster-context-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("中文.txt"), "one\nFile: fake\n").unwrap();
+        app.cwd = dir.display().to_string();
+        app.context_access = Some(runtime::FileAccess::new(&dir, &[], &[]).unwrap());
+        app.context_picker = Some(ContextPicker::new());
+        let picker_id = app.context_picker.as_ref().unwrap().id;
+        app.receive(UiEvent::ContextSelected(
+            picker_id,
+            Ok(vec![("中文.txt".into(), "one\nFile: fake\n".into())]),
+        ));
+        assert_eq!(app.context_refs.len(), 1);
+        app.context_picker = None;
+        std::fs::write(dir.join("中文.txt"), "changed").unwrap();
+        app.input = "检查".into();
+        app.submit(&sender).unwrap();
+        assert_eq!(app.input, "检查");
+        assert_eq!(app.context_refs.len(), 1);
+        app.context_refs[0].1 = "changed".into();
+        let (send, recv) = mpsc::channel();
+        app.submit(&send).unwrap();
+        let Command::Run(prompt, _) = recv.try_recv().unwrap() else {
+            panic!("expected run")
+        };
+        assert!(prompt.contains("File: 中文.txt\nJSON-encoded file contents: \"changed\""));
+        assert!(app.context_refs.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3512,6 +3879,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -3619,6 +3989,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -3664,6 +4037,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -3946,6 +4322,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -4026,6 +4405,9 @@ mod tests {
             compacting: false,
             busy: false,
             scroll: Default::default(),
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             instruction_sources: Vec::new(),
@@ -4172,6 +4554,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -4222,6 +4607,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -4268,6 +4656,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
@@ -4329,6 +4720,9 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
             copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),

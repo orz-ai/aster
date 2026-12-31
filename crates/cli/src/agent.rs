@@ -134,6 +134,9 @@ impl Agent {
             .and_then(|s| self.config.context_window(s));
         self.inner.set_context_window(tokens.or(metadata));
     }
+    pub fn file_access(&self) -> Option<runtime::FileAccess> {
+        self.inner.file_access()
+    }
     pub fn set_file_access(&mut self, access: runtime::FileAccess) {
         self.inner.set_file_access(access);
     }

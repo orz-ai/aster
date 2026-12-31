@@ -134,6 +134,9 @@ impl CodingAgent {
     pub fn set_approval_handler(&mut self, handler: ApprovalHandler) {
         self.approval_handler = Some(handler);
     }
+    pub fn file_access(&self) -> Option<FileAccess> {
+        self.file_access.as_ref().ok().cloned()
+    }
     pub fn set_file_access(&mut self, access: FileAccess) {
         self.last_usage = None;
         self.file_access = Ok(access);
@@ -470,7 +473,7 @@ impl CodingAgent {
                     for word in text.split_whitespace().filter_map(|s| s.strip_prefix('@')) {
                         targets.push((word.to_owned(), false));
                     }
-                    if let Some(path) = text.lines().next().and_then(|s| s.strip_prefix("File: ")) {
+                    for path in text.lines().filter_map(|s| s.strip_prefix("File: ")) {
                         targets.push((path.to_owned(), false));
                     }
                     break;

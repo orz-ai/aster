@@ -4,6 +4,7 @@ mod chatgpt;
 mod clipboard;
 #[cfg(windows)]
 mod console_encoding;
+mod context;
 #[cfg(any(windows, test))]
 mod git_bash;
 mod markdown;
