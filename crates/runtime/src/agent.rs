@@ -925,6 +925,7 @@ impl CodingAgent {
                 return Ok(true);
             }
             for (index, call) in calls.iter().enumerate() {
+                let tool_started = std::time::Instant::now();
                 let id = &call.id;
                 let name = &call.name;
                 let raw = &call.arguments;
@@ -1156,23 +1157,38 @@ impl CodingAgent {
                     error,
                     output: output.clone(),
                 });
-                // Keep model context and persisted history bounded independently of the live UI.
+                let detail = storage::session::ToolDetail {
+                    elapsed_ms: tool_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    output: (name == "bash" && output.len() > 100_000).then(|| output.clone()),
+                };
+                // Keep model context bounded independently of the expandable output.
                 let output = if name == "bash" && output.len() > 100_000 {
                     let mut end = 100_000;
                     while !output.is_char_boundary(end) {
                         end -= 1;
                     }
-                    format!("{}\n[Model and session history output truncated at 100 KB; expanded output is only available until this session is reopened.]",&output[..end])
+                    format!("{}\n[Model output truncated at 100 KB; expandable output is kept in the session.]",&output[..end])
                 } else {
                     output
                 };
-                self.record_message(Message::ToolResult {
+                let message = Message::ToolResult {
                     result: ToolResult {
                         call_id: id.clone(),
                         output,
                         is_error: error,
                     },
-                })?;
+                };
+                if let Some(path) = self
+                    .session_path
+                    .as_deref()
+                    .filter(|_| self.session_dir.is_some())
+                {
+                    Session::append_tool_result(path, &message, &detail)?;
+                }
+                self.session
+                    .tool_details
+                    .insert(self.session.messages.len(), detail);
+                self.session.messages.push(message);
                 if let Some((kind, detail)) = stop {
                     self.record_stop(kind, &detail)?;
                 }

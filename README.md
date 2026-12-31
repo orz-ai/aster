@@ -230,7 +230,7 @@ Enter `/copy` to open the latest assistant reply as its original Markdown. Use â
 
 ### Tool output
 
-Expand a tool call in the execution record to inspect its output and elapsed time. Live foreground command output is kept up to 1 MiB and marked when truncated. The model and saved history receive up to 100 KB, so output beyond that limit is available only while the current interface remains open. Tool output may contain sensitive data and is not redacted.
+Expand a tool call in the execution record to inspect its output and elapsed time. Live foreground command output is kept up to 1 MiB and marked when truncated. The model receives up to 100 KB. Expandable output is saved in the session, including after reopening. Tool output may contain sensitive data and is not redacted.
 
 ### Background tasks
 

@@ -1247,7 +1247,16 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
             }
             domain::Message::ToolResult { result } => {
                 if let Some(i) = calls.remove(&result.call_id) {
-                    work::complete(&mut messages[i], result.is_error, &result.output);
+                    let detail = session.tool_details.get(&index);
+                    if let Some(detail) = detail {
+                        messages[i]
+                            .text
+                            .push_str(&format!(" · {:.1}s", detail.elapsed_ms as f64 / 1000.0));
+                    }
+                    let output = detail
+                        .and_then(|d| d.output.as_deref())
+                        .unwrap_or(&result.output);
+                    work::complete(&mut messages[i], result.is_error, output);
                     continue;
                 }
                 messages.push(Message {
@@ -3801,6 +3810,55 @@ mod tests {
         };
         assert!(prompt.contains("File: 中文.txt\nJSON-encoded file contents: \"changed\""));
         assert!(app.context_refs.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restored_tool_output_keeps_complete_detail_and_elapsed_time() {
+        let dir = std::env::temp_dir().join(format!("aster-tool-detail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let mut session = storage::session::Session::new(dir.clone());
+        session.create_log(&path).unwrap();
+        let user = domain::Message::User {
+            text: "查找".into(),
+        };
+        let call = domain::Message::Assistant {
+            content: vec![domain::ContentBlock::ToolCall {
+                call: domain::ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        };
+        let result = domain::Message::ToolResult {
+            result: domain::ToolResult {
+                call_id: "t1".into(),
+                output: "exit code: 0\nshort".into(),
+                is_error: false,
+            },
+        };
+        storage::session::Session::append(&path, &user).unwrap();
+        storage::session::Session::append(&path, &call).unwrap();
+        let output = format!("exit code: 0\n{}结尾", "中".repeat(40_000));
+        storage::session::Session::append_tool_result(
+            &path,
+            &result,
+            &storage::session::ToolDetail {
+                elapsed_ms: 1250,
+                output: Some(output.clone()),
+            },
+        )
+        .unwrap();
+        session = storage::session::Session::load(&path).unwrap();
+        let messages = session_messages(&session);
+        let tool = messages.iter().find(|m| m.role == Role::Tool).unwrap();
+        assert!(tool.text.contains("1.2s"));
+        assert!(tool.text.ends_with("结尾"));
+        assert!(
+            matches!(session.messages.last(),Some(domain::Message::ToolResult{result}) if result.output.len()<100)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
