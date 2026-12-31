@@ -229,6 +229,15 @@ impl CodingAgent {
         Ok(summary)
     }
 
+    pub fn start_user_terminal(&mut self, command: &str) -> Result<String> {
+        if !self.selected_tools.iter().any(|name| name == "bash") {
+            bail!("bash 工具已禁用")
+        }
+        if self.approval_policy == ApprovalPolicy::Deny {
+            bail!("审批策略禁止执行命令")
+        }
+        self.tasks.start_tty(&self.session.cwd, command, 3600)
+    }
     pub fn tasks(&mut self) -> &mut crate::tasks::Tasks {
         &mut self.tasks
     }
@@ -1048,7 +1057,13 @@ impl CodingAgent {
                                         .as_u64()
                                         .unwrap_or(3600)
                                         .clamp(1, 86400);
-                                    self.tasks.start(&self.session.cwd, command, timeout)
+                                    if args["tty"].as_bool() == Some(true) {
+                                        self.tasks.start_tty(&self.session.cwd, command, timeout)
+                                    } else {
+                                        self.tasks.start(&self.session.cwd, command, timeout)
+                                    }
+                                } else if name == "bash" && args["tty"].as_bool() == Some(true) {
+                                    Err(anyhow::anyhow!("tty requires background=true"))
                                 } else if name == "task_list" {
                                     Ok(self.tasks.list())
                                 } else if name == "task_output" {
@@ -1413,6 +1428,30 @@ mod tests {
         agent.clear();
         assert_eq!(agent.instruction_sources().len(), 1);
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_terminal_honors_tool_and_approval_policy() -> Result<()> {
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(Default::default()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(std::env::current_dir()?),
+            None,
+            None,
+            vec![],
+        );
+        assert!(agent.start_user_terminal("sleep 10").is_err());
+        agent.selected_tools.push("bash".into());
+        agent.set_approval_policy(ApprovalPolicy::Deny);
+        assert!(agent.start_user_terminal("sleep 10").is_err());
+        agent.set_approval_policy(ApprovalPolicy::Ask);
+        assert!(agent.start_user_terminal("sleep 10")?.contains("任务 1"));
+        let result = agent.tasks.shutdown().await;
+        assert!(!result.contains("退出未确认"));
         Ok(())
     }
 

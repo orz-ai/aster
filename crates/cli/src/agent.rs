@@ -96,6 +96,9 @@ impl Agent {
         }
         self.inner.turn_cancellable(prompt, cancel).await
     }
+    pub fn start_user_terminal(&mut self, command: &str) -> Result<String> {
+        self.inner.start_user_terminal(command)
+    }
     pub fn tasks(&mut self) -> &mut runtime::tasks::Tasks {
         self.inner.tasks()
     }

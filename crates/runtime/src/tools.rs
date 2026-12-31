@@ -49,10 +49,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
         definition(
             "bash",
             &format!(
-                "Run a shell command in the working directory using {}. Set background=true to start a managed task with interactive stdin.",
+                "Run a shell command in the working directory using {}. Set background=true to start a managed task with interactive stdin. Set tty=true with background=true for programs requiring a terminal.",
                 shell_description()
             ),
-            json!({"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400}},"required":["command"],"additionalProperties":false}),
+            json!({"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean"},"tty":{"type":"boolean"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400}},"required":["command"],"additionalProperties":false}),
         ),
     ]
 }

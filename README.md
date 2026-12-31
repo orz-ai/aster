@@ -234,9 +234,9 @@ Expand a tool call in the execution record to inspect its output and elapsed tim
 
 ### Background tasks
 
-Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. The tools write to a pipe, not a terminal, so programs requiring a TTY are not supported.
+Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. Add `tty: true` together with `background: true` to allocate a virtual terminal for terminal applications.
 
-In the interactive CLI, `/tasks` lists tasks, `/tasks output ID` shows the last 128 KiB, `/tasks input ID text` writes a line, `/tasks close ID` closes stdin, and `/tasks stop ID` stops it. Include a newline in agent input when a command waits for a line. Tasks end on timeout, session switch, new session or normal exit. Aster reports cleanup failures. Detached descendants can survive and require manual inspection.
+In the interactive CLI, `/tasks start nano notes.txt` starts a terminal task and `/tasks attach 1` opens it. Keyboard input, colors and resizing are forwarded. Ctrl+] detaches without stopping the task. Mouse input and some advanced terminal protocols are not forwarded. Direct starts obey `--approval deny` and require the `bash` tool. `/tasks` lists tasks, `/tasks output ID` shows the last 128 KiB, `/tasks input ID text` writes a line, `/tasks close ID` closes stdin, and `/tasks stop ID` stops it. Include a newline in agent input when a command waits for a line. Tasks end on timeout, session switch, new session or normal exit. Aster reports cleanup failures. Detached descendants can survive and require manual inspection.
 
 ### File review
 

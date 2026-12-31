@@ -29,6 +29,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
+    TerminalScreen(u64, Result<runtime::tasks::TaskScreen, String>),
+    TerminalInputError(u64, String),
     ContextResults(uuid::Uuid, String, Result<Vec<(String, bool)>, String>),
     ContextSelected(uuid::Uuid, Result<Vec<(String, String)>, String>),
     PlanUpdated(domain::Plan),
@@ -70,6 +72,8 @@ struct ApprovalPrompt {
 }
 
 enum Command {
+    TerminalScreen(u64, u16, u16),
+    TerminalInput(u64, String),
     Task(String),
     Activity(bool),
     Undo,
@@ -253,6 +257,14 @@ struct Message {
     text: String,
 }
 
+struct TaskTerminal {
+    id: u64,
+    screen: Option<runtime::tasks::TaskScreen>,
+    error: Option<String>,
+    requested: bool,
+    last_poll: std::time::Instant,
+}
+
 struct ContextPicker {
     id: uuid::Uuid,
     query: String,
@@ -311,6 +323,7 @@ impl CopySelection {
 }
 
 struct App {
+    task_terminal: Option<TaskTerminal>,
     context_access: Option<runtime::FileAccess>,
     context_refs: Vec<(String, String)>,
     context_picker: Option<ContextPicker>,
@@ -430,6 +443,7 @@ impl App {
 
     fn modal_open(&self) -> bool {
         self.approval.is_some()
+            || self.task_terminal.is_some()
             || self.context_picker.is_some()
             || self.copy_selection.is_some()
             || self.status_scroll.is_some()
@@ -461,6 +475,7 @@ impl App {
             plan,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: agent.file_access(),
             context_refs: Vec::new(),
             context_picker: None,
@@ -814,6 +829,21 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if let Some(id) = prompt.strip_prefix("/tasks attach ") {
+            match id.trim().parse::<u64>() {
+                Ok(id) => {
+                    self.task_terminal = Some(TaskTerminal {
+                        id,
+                        screen: None,
+                        error: None,
+                        requested: false,
+                        last_poll: std::time::Instant::now() - Duration::from_secs(1),
+                    })
+                }
+                Err(_) => self.warning("用法：/tasks attach 任务编号".into()),
+            }
+            return Ok(false);
+        }
         if prompt == "/context" {
             self.context_picker = Some(ContextPicker::new());
             return Ok(false);
@@ -986,6 +1016,27 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::TerminalScreen(id, result) => {
+                if let Some(view) = &mut self.task_terminal {
+                    if view.id == id {
+                        view.requested = false;
+                        match result {
+                            Ok(screen) => {
+                                view.screen = Some(screen);
+                                view.error = None
+                            }
+                            Err(error) => view.error = Some(error),
+                        }
+                    }
+                }
+            }
+            UiEvent::TerminalInputError(id, error) => {
+                if let Some(view) = &mut self.task_terminal {
+                    if view.id == id {
+                        view.error = Some(error)
+                    }
+                }
+            }
             UiEvent::ContextResults(id, query, result) => {
                 if let Some(p) = &mut self.context_picker {
                     if p.id != id {
@@ -1449,18 +1500,36 @@ pub fn interactive(
                 Command::New | Command::Switch(_) | Command::Run(..)
             );
             match command {
+                Command::TerminalScreen(id, rows, cols) => {
+                    let result = agent
+                        .tasks()
+                        .screen(id, rows, cols)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = event_tx.send(UiEvent::TerminalScreen(id, result));
+                }
+                Command::TerminalInput(id, text) => {
+                    if let Err(error) = runtime.block_on(agent.tasks().input(id, Some(&text))) {
+                        let _ =
+                            event_tx.send(UiEvent::TerminalInputError(id, format!("{error:#}")));
+                    }
+                }
                 Command::Task(line) => {
                     let mut parts = line.splitn(4, ' ');
                     parts.next();
                     let action = parts.next().unwrap_or("list");
                     let id = parts.next().and_then(|n| n.parse::<u64>().ok());
-                    let result=match (action,id) {
+                    let result = if action == "start" {
+                        let command = line.strip_prefix("/tasks start ").unwrap_or("");
+                        runtime.block_on(async { agent.start_user_terminal(command) })
+                    } else {
+                        match (action,id) {
                         ("list",_) => Ok(agent.tasks().list()),
                         ("output",Some(id)) => agent.tasks().output(id),
                         ("stop",Some(id)) => agent.tasks().stop(id),
                         ("input",Some(id)) => { let text=format!("{}\n",parts.next().unwrap_or("")); runtime.block_on(agent.tasks().input(id,Some(&text))) },
                         ("close",Some(id)) => runtime.block_on(agent.tasks().input(id,None)),
-                        _ => Err(anyhow::anyhow!("用法: /tasks、/tasks output ID、/tasks stop ID、/tasks input ID 内容、/tasks close ID")),
+                        _ => Err(anyhow::anyhow!("用法: /tasks start 命令、/tasks attach ID、/tasks output ID、/tasks stop ID、/tasks input ID 内容、/tasks close ID")),
+                    }
                     };
                     let _ =
                         event_tx.send(UiEvent::LocalResult(result.map_err(|e| format!("{e:#}"))));
@@ -1621,6 +1690,18 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
+        if let Some(view) = &mut app.task_terminal {
+            if !view.requested && view.last_poll.elapsed() >= Duration::from_millis(120) {
+                let (cols, rows) = crossterm::terminal::size()?;
+                command_tx.send(Command::TerminalScreen(
+                    view.id,
+                    rows.saturating_sub(2).max(2),
+                    cols.saturating_sub(2).max(2),
+                ))?;
+                view.requested = true;
+                view.last_poll = std::time::Instant::now();
+            }
+        }
         if let (Some(picker), Some(access)) = (&mut app.context_picker, &app.context_access) {
             if !picker.searching
                 && picker.last_query.as_ref() != Some(&picker.query)
@@ -1659,6 +1740,19 @@ pub fn interactive(
             continue;
         }
         match event::read()? {
+            Event::Paste(text) if app.task_terminal.is_some() => {
+                let view = app.task_terminal.as_mut().unwrap();
+                if text.len() > 16372 {
+                    view.error = Some("粘贴内容超过 16 KB".into());
+                } else {
+                    let text = if view.screen.as_ref().is_some_and(|s| s.bracketed_paste) {
+                        format!("\x1b[200~{text}\x1b[201~")
+                    } else {
+                        text
+                    };
+                    command_tx.send(Command::TerminalInput(view.id, text))?;
+                }
+            }
             Event::Paste(_)
                 if app.context_picker.is_some()
                     || app.copy_selection.is_some()
@@ -1687,6 +1781,19 @@ pub fn interactive(
                 app.reset_slash_selection();
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if let Some(view) = &app.task_terminal {
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+                    {
+                        app.task_terminal = None;
+                    } else if let Some(data) = terminal_key(
+                        key,
+                        view.screen.as_ref().is_some_and(|s| s.application_cursor),
+                    ) {
+                        command_tx.send(Command::TerminalInput(view.id, data))?;
+                    }
+                    continue;
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
@@ -2139,6 +2246,60 @@ pub fn interactive(
         .join()
         .map_err(|_| anyhow::anyhow!("任务清理线程异常退出"))?;
     Ok(())
+}
+
+fn terminal_key(key: KeyEvent, application_cursor: bool) -> Option<String> {
+    let modifiers = key.modifiers;
+    let modifier = 1
+        + u8::from(modifiers.contains(KeyModifiers::SHIFT))
+        + 2 * u8::from(modifiers.contains(KeyModifiers::ALT))
+        + 4 * u8::from(modifiers.contains(KeyModifiers::CONTROL));
+    let arrow = match key.code {
+        KeyCode::Up => Some('A'),
+        KeyCode::Down => Some('B'),
+        KeyCode::Right => Some('C'),
+        KeyCode::Left => Some('D'),
+        KeyCode::Home => Some('H'),
+        KeyCode::End => Some('F'),
+        _ => None,
+    };
+    if let Some(ch) = arrow {
+        return Some(if modifier > 1 {
+            format!("\x1b[1;{modifier}{ch}")
+        } else if application_cursor {
+            format!("\x1bO{ch}")
+        } else {
+            format!("\x1b[{ch}")
+        });
+    }
+    let mut value = match key.code {
+        KeyCode::Char(ch)
+            if modifiers.contains(KeyModifiers::CONTROL) && ch.is_ascii_alphabetic() =>
+        {
+            ((ch.to_ascii_lowercase() as u8 - b'a' + 1) as char).to_string()
+        }
+        KeyCode::Char(' ' | '@') if modifiers.contains(KeyModifiers::CONTROL) => "\0".into(),
+        KeyCode::Char(ch) => ch.to_string(),
+        KeyCode::Enter => "\r".into(),
+        KeyCode::Tab => "\t".into(),
+        KeyCode::BackTab => "\x1b[Z".into(),
+        KeyCode::Backspace => "\x7f".into(),
+        KeyCode::Esc => "\x1b".into(),
+        KeyCode::Delete => "\x1b[3~".into(),
+        KeyCode::Insert => "\x1b[2~".into(),
+        KeyCode::PageUp => "\x1b[5~".into(),
+        KeyCode::PageDown => "\x1b[6~".into(),
+        KeyCode::F(n @ 1..=4) => format!("\x1bO{}", (b'P' + n - 1) as char),
+        KeyCode::F(n @ 5..=12) => format!(
+            "\x1b[{}~",
+            [15, 17, 18, 19, 20, 21, 23, 24][(n - 5) as usize]
+        ),
+        _ => return None,
+    };
+    if modifiers.contains(KeyModifiers::ALT) {
+        value.insert(0, '\x1b');
+    }
+    Some(value)
 }
 
 fn is_newline_key(key: KeyEvent) -> bool {
@@ -2674,6 +2835,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
     if app.work.selected.is_none()
+        && app.task_terminal.is_none()
         && app.model_picker.is_none()
         && app.context_picker.is_none()
         && app.copy_selection.is_none()
@@ -2755,6 +2917,74 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                     .style(Style::default().bg(popup_bg).fg(popup_fg)),
                 popup,
             );
+        }
+    }
+    if let Some(view) = &app.task_terminal {
+        let popup = area;
+        clear_popup(frame, popup);
+        let title = format!(
+            " 任务 {} · {} · Ctrl+] 返回 ",
+            view.id,
+            view.screen.as_ref().map_or("连接中", |s| s.status.as_str())
+        );
+        let block = Block::default()
+            .title(clip_columns(&title, popup.width.saturating_sub(2) as usize))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if let Some(error) = &view.error {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
+                inner,
+            );
+        } else if let Some(screen) = &view.screen {
+            for cell in &screen.cells {
+                if cell.row >= inner.height || cell.col >= inner.width {
+                    continue;
+                }
+                let convert = |c: &runtime::tasks::TaskColor, default: Color| match c {
+                    runtime::tasks::TaskColor::Default => default,
+                    runtime::tasks::TaskColor::Indexed(n) => Color::Indexed(*n),
+                    runtime::tasks::TaskColor::Rgb(r, g, b) => Color::Rgb(*r, *g, *b),
+                };
+                let mut style = Style::default()
+                    .fg(convert(&cell.fg, popup_fg))
+                    .bg(convert(&cell.bg, popup_bg));
+                if cell.bold {
+                    style = style.add_modifier(Modifier::BOLD)
+                }
+                if cell.italic {
+                    style = style.add_modifier(Modifier::ITALIC)
+                }
+                if cell.underline {
+                    style = style.add_modifier(Modifier::UNDERLINED)
+                }
+                if cell.inverse {
+                    style = style.add_modifier(Modifier::REVERSED)
+                }
+                frame.buffer_mut().set_stringn(
+                    inner.x + cell.col,
+                    inner.y + cell.row,
+                    &cell.text,
+                    (inner.width - cell.col) as usize,
+                    style,
+                );
+            }
+        } else {
+            frame.render_widget(Paragraph::new("正在连接终端…"), inner);
+        }
+        if let Some(screen) = &view.screen {
+            if !screen.hide_cursor
+                && screen.cursor_col < inner.width
+                && screen.cursor_row < inner.height
+            {
+                frame.set_cursor_position((
+                    inner.x + screen.cursor_col,
+                    inner.y + screen.cursor_row,
+                ));
+            }
         }
     }
     if let Some(p) = &app.context_picker {
@@ -3435,6 +3665,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -3649,6 +3880,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -3907,6 +4139,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_keys_forward_control_navigation_and_application_mode() {
+        assert_eq!(
+            terminal_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                false
+            )
+            .as_deref(),
+            Some("\x03")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false).as_deref(),
+            Some("\x1b[A")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true).as_deref(),
+            Some("\x1bOA")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), false).as_deref(),
+            Some("\x1b[1;2A")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), false).as_deref(),
+            Some("\x1b[15~")
+        );
+        assert_eq!(
+            terminal_key(
+                KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE),
+                false
+            )
+            .as_deref(),
+            Some("你")
+        );
+    }
+
+    #[test]
     fn recognizes_multiline_keys_without_changing_plain_enter() {
         for key in [
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
@@ -3937,6 +4205,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4047,6 +4316,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4095,6 +4365,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4380,6 +4651,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4463,6 +4735,7 @@ mod tests {
             compacting: false,
             busy: false,
             scroll: Default::default(),
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4612,6 +4885,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4665,6 +4939,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4714,6 +4989,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: false,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,
@@ -4778,6 +5054,7 @@ mod tests {
             plan: None,
             compacting: false,
             busy: true,
+            task_terminal: None,
             context_access: None,
             context_refs: Vec::new(),
             context_picker: None,

@@ -235,9 +235,9 @@ Agent 可以使用 `update_plan` 创建和更新计划。步骤状态包括待�
 
 ### 后台任务
 
-Agent 可通过 `bash` 的 `background: true` 启动受管理进程，与普通命令使用同样的审批。`timeout_seconds` 默认 3600 秒，最多 86400 秒。Agent 可以用 `task_list`、`task_output`、`task_input`、`task_stop` 管理任务，其中写入输入需要审批。标准输入是管道，要求交互终端（TTY）的程序暂不支持。
+Agent 可通过 `bash` 的 `background: true` 启动受管理进程，与普通命令使用同样的审批。`timeout_seconds` 默认 3600 秒，最多 86400 秒。Agent 可以用 `task_list`、`task_output`、`task_input`、`task_stop` 管理任务，其中写入输入需要审批。需要终端界面的程序可同时设置 `background: true` 和 `tty: true`，使用虚拟终端。
 
-交互界面输入 `/tasks` 查看列表，`/tasks output ID` 查看最近 128 KiB 输出，`/tasks input ID 内容` 写入一行输入，`/tasks close ID` 关闭输入，`/tasks stop ID` 停止任务。等待一行输入的程序需要换行，Agent 可在输入中提供 `\n`。超时、切换或新建会话、正常退出时会清理任务，清理失败会显示。脱离进程组或进程树的子进程可能仍然运行，需要自行检查。
+交互界面输入 `/tasks start nano notes.txt` 启动终端任务，再输入 `/tasks attach 1` 进入。支持键盘输入、颜色和窗口尺寸变化，Ctrl+] 返回 Aster 且不会停止任务。鼠标输入和部分高级终端协议暂不转发。直接启动仍受 `--approval deny` 及 `bash` 工具开关约束。输入 `/tasks` 查看列表，`/tasks output ID` 查看最近 128 KiB 输出，`/tasks input ID 内容` 写入一行输入，`/tasks close ID` 关闭输入，`/tasks stop ID` 停止任务。等待一行输入的程序需要换行，Agent 可在输入中提供 `\n`。超时、切换或新建会话、正常退出时会清理任务，清理失败会显示。脱离进程组或进程树的子进程可能仍然运行，需要自行检查。
 
 ### 文件审阅
 
