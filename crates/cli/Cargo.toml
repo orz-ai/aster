@@ -38,6 +38,7 @@ async-trait.workspace = true
 reqwest.workspace = true
 ring = "0.17"
 base64 = "0.22"
+globset = "0.4"
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]

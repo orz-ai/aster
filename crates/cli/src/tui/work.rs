@@ -11,6 +11,8 @@ pub(super) struct Work {
     pinned: bool,
     running: Option<(usize, Instant)>,
     times: HashMap<usize, (Duration, &'static str)>,
+    tool_start: HashMap<usize, Instant>,
+    tool_duration: HashMap<usize, Duration>,
     open: HashSet<usize>,
     pub selected: Option<usize>,
     focus: bool,
@@ -114,6 +116,14 @@ impl Work {
         self.anchor = Some(self.start);
     }
 
+    pub fn tool_start(&mut self, index: usize) {
+        self.tool_start.insert(index, Instant::now());
+    }
+    pub fn tool_finish(&mut self, index: usize) {
+        if let Some(start) = self.tool_start.remove(&index) {
+            self.tool_duration.insert(index, start.elapsed());
+        }
+    }
     pub fn begin(&mut self, user: usize) {
         self.selected = None;
         self.running = Some((user, Instant::now()));
@@ -318,7 +328,17 @@ impl Work {
                             },
                         ));
                         let error = m.role == Role::ToolError;
-                        node(i, "    ", label, error, lines);
+                        let elapsed = self
+                            .tool_duration
+                            .get(&i)
+                            .map(|d| format!(" · {:.1}s", d.as_secs_f32()))
+                            .or_else(|| {
+                                self.tool_start
+                                    .get(&i)
+                                    .map(|s| format!(" · 运行中 {}s", s.elapsed().as_secs()))
+                            })
+                            .unwrap_or_default();
+                        node(i, "    ", &format!("{label}{elapsed}"), error, lines);
                         let full = self.open.contains(&i);
                         if full || (active.is_some() && i == g.last) {
                             let columns = width.saturating_sub(5).max(1);

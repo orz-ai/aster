@@ -29,6 +29,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
+    TerminalScreen(u64, Result<runtime::tasks::TaskScreen, String>),
+    TerminalInputError(u64, String),
+    ContextResults(uuid::Uuid, String, Result<Vec<(String, bool)>, String>),
+    ContextSelected(uuid::Uuid, Result<Vec<(String, String)>, String>),
+    PlanUpdated(domain::Plan),
+    ContextCompacting(bool),
     InstructionSources(Vec<String>),
     Delta(String),
     ContextUsage(domain::Billing, usize, Option<usize>, bool, bool),
@@ -66,6 +72,8 @@ struct ApprovalPrompt {
 }
 
 enum Command {
+    TerminalScreen(u64, u16, u16),
+    TerminalInput(u64, String),
     Task(String),
     Activity(bool),
     Undo,
@@ -207,6 +215,9 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/context", "选择文件或目录上下文"),
+    ("/copy", "复制或选择上一条回复"),
+    ("/plan", "查看任务计划"),
     ("/tasks", "查看和管理后台任务"),
     ("/activity", "查看本轮操作，追加 all 查看全部"),
     ("/undo", "撤销最近一轮文件修改，不含 Shell"),
@@ -246,15 +257,87 @@ struct Message {
     text: String,
 }
 
+struct TaskTerminal {
+    id: u64,
+    screen: Option<runtime::tasks::TaskScreen>,
+    error: Option<String>,
+    requested: bool,
+    last_poll: std::time::Instant,
+}
+
+struct ContextPicker {
+    id: uuid::Uuid,
+    query: String,
+    results: Vec<(String, bool)>,
+    selected: usize,
+    last_query: Option<String>,
+    changed: std::time::Instant,
+    searching: bool,
+    adding: bool,
+    show_selected: bool,
+    feedback: String,
+}
+impl ContextPicker {
+    fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            last_query: None,
+            changed: std::time::Instant::now(),
+            searching: false,
+            adding: false,
+            show_selected: false,
+            feedback: "正在搜索…".into(),
+        }
+    }
+}
+
+struct CopySelection {
+    text: String,
+    anchor: usize,
+    cursor: usize,
+    scroll: usize,
+    feedback: Option<String>,
+}
+impl CopySelection {
+    fn lines(&self) -> Vec<&str> {
+        self.text.split('\n').collect()
+    }
+    fn selected(&self) -> String {
+        let lines = self.lines();
+        let first = self.anchor.min(self.cursor).min(lines.len() - 1);
+        let last = self.anchor.max(self.cursor).min(lines.len() - 1);
+        lines[first..=last].join("\n")
+    }
+    fn move_to(&mut self, delta: isize, extend: bool) {
+        self.cursor = self
+            .cursor
+            .saturating_add_signed(delta)
+            .min(self.lines().len() - 1);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+}
+
 struct App {
+    task_terminal: Option<TaskTerminal>,
+    context_access: Option<runtime::FileAccess>,
+    context_refs: Vec<(String, String)>,
+    context_picker: Option<ContextPicker>,
+    copy_selection: Option<CopySelection>,
     work: work::Work,
     model: String,          // 当前使用的模型名，如 "gpt-4o"
     cwd: String,            // 当前工作目录（current working directory）
     messages: Vec<Message>, // 对话历史，消息列表
     input: String,          // 用户正在输入的那行文本
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
-    busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
-    scroll: ScrollState,    // 消息区的滚动位置
+    plan: Option<domain::Plan>,
+    compacting: bool,
+    busy: bool,          // 是否正在处理请求（用于显示 spinner、禁用输入等）
+    scroll: ScrollState, // 消息区的滚动位置
     instruction_sources: Vec<String>,
     status_scroll: Option<usize>,
     help: bool, // 是否显示帮助面板/快捷键提示
@@ -360,6 +443,9 @@ impl App {
 
     fn modal_open(&self) -> bool {
         self.approval.is_some()
+            || self.task_terminal.is_some()
+            || self.context_picker.is_some()
+            || self.copy_selection.is_some()
             || self.status_scroll.is_some()
             || self.help
             || self.picker.is_some()
@@ -379,13 +465,21 @@ impl App {
 
     fn new(agent: &Agent) -> Self {
         let messages = session_messages(agent.session());
+        let plan = agent.session().plan.clone();
         Self {
             model: agent.model().to_owned(),
             cwd: agent.cwd().display().to_string(),
             messages,
             input: String::new(),
             cursor: 0,
+            plan,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: agent.file_access(),
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: agent.instruction_sources(),
@@ -735,6 +829,53 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if let Some(id) = prompt.strip_prefix("/tasks attach ") {
+            match id.trim().parse::<u64>() {
+                Ok(id) => {
+                    self.task_terminal = Some(TaskTerminal {
+                        id,
+                        screen: None,
+                        error: None,
+                        requested: false,
+                        last_poll: std::time::Instant::now() - Duration::from_secs(1),
+                    })
+                }
+                Err(_) => self.warning("用法：/tasks attach 任务编号".into()),
+            }
+            return Ok(false);
+        }
+        if prompt == "/context" {
+            self.context_picker = Some(ContextPicker::new());
+            return Ok(false);
+        }
+        if prompt == "/plan" {
+            let text = self
+                .plan
+                .as_ref()
+                .map(format_plan)
+                .unwrap_or_else(|| "当前会话没有计划".into());
+            self.status(text);
+            return Ok(false);
+        }
+        if prompt == "/copy" {
+            if let Some(message) = self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && !m.text.is_empty())
+            {
+                self.copy_selection = Some(CopySelection {
+                    text: message.text.clone(),
+                    anchor: 0,
+                    cursor: 0,
+                    scroll: 0,
+                    feedback: None,
+                });
+            } else {
+                self.warning("暂无可复制的回复".into());
+            }
+            return Ok(false);
+        }
         if prompt == "/status" {
             self.status_scroll = Some(0);
             return Ok(false);
@@ -753,6 +894,8 @@ impl App {
             self.busy = true;
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
+            self.plan = None;
+            self.context_refs.clear();
             self.work = Default::default();
             self.messages.clear();
             self.context_usage = None;
@@ -814,13 +957,57 @@ impl App {
         } else if prompt.starts_with('/') {
             self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
+            let mut sent = prompt.clone();
+            if !self.context_refs.is_empty() {
+                let Some(access) = &self.context_access else {
+                    self.error("文件访问配置不可用".into());
+                    self.input = prompt;
+                    self.cursor = self.input.len();
+                    return Ok(false);
+                };
+                for (path, original) in &self.context_refs {
+                    let content = match access.read(std::path::Path::new(&self.cwd), path) {
+                        Ok(content) if &content == original => content,
+                        Ok(_) => {
+                            self.error(format!("文件已变化，请重新选择：{path}"));
+                            self.input = prompt;
+                            self.cursor = self.input.len();
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            self.error(format!("无法读取上下文：{error:#}"));
+                            self.input = prompt;
+                            self.cursor = self.input.len();
+                            return Ok(false);
+                        }
+                    };
+                    sent.push_str(&format!(
+                        "\n\nFile: {path}\nJSON-encoded file contents: {}",
+                        serde_json::to_string(&content)?
+                    ));
+                }
+            }
             self.work.begin(self.messages.len());
+            let display = if self.context_refs.is_empty() {
+                prompt.clone()
+            } else {
+                format!(
+                    "{}\n已选上下文：{}",
+                    prompt,
+                    self.context_refs
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             self.messages.push(Message {
                 role: Role::User,
-                text: prompt.clone(),
+                text: display,
             });
             let (cancel, receiver) = tokio::sync::watch::channel(false);
-            sender.send(Command::Run(prompt, receiver))?;
+            sender.send(Command::Run(sent, receiver))?;
+            self.context_refs.clear();
             self.cancel_turn = Some(cancel);
             self.busy = true;
         }
@@ -829,6 +1016,78 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::TerminalScreen(id, result) => {
+                if let Some(view) = &mut self.task_terminal {
+                    if view.id == id {
+                        view.requested = false;
+                        match result {
+                            Ok(screen) => {
+                                view.screen = Some(screen);
+                                view.error = None
+                            }
+                            Err(error) => view.error = Some(error),
+                        }
+                    }
+                }
+            }
+            UiEvent::TerminalInputError(id, error) => {
+                if let Some(view) = &mut self.task_terminal {
+                    if view.id == id {
+                        view.error = Some(error)
+                    }
+                }
+            }
+            UiEvent::ContextResults(id, query, result) => {
+                if let Some(p) = &mut self.context_picker {
+                    if p.id != id {
+                        return;
+                    }
+                    p.searching = false;
+                    if p.query == query {
+                        match result {
+                            Ok(items) => {
+                                p.results = items;
+                                p.selected = 0;
+                                p.feedback =
+                                    "Enter 添加 · Tab 查看已选 · Esc 返回（最多显示 200 项）".into()
+                            }
+                            Err(e) => p.feedback = format!("搜索失败：{e}"),
+                        }
+                    }
+                }
+            }
+            UiEvent::ContextSelected(id, result) => {
+                if let Some(p) = &mut self.context_picker {
+                    if p.id != id {
+                        return;
+                    }
+                    p.adding = false;
+                    match result {
+                        Ok(items) => {
+                            let mut merged = self.context_refs.clone();
+                            for (path, text) in items {
+                                if !merged.iter().any(|(p, _)| p == &path) {
+                                    merged.push((path, text));
+                                }
+                            }
+                            if merged.len() > 20
+                                || merged.iter().map(|(_, s)| s.len()).sum::<usize>() > 200_000
+                            {
+                                p.feedback = "最多选择 20 个文件、共 200 KB".into()
+                            } else {
+                                self.context_refs = merged;
+                                p.feedback = "已添加，可继续选择".into()
+                            }
+                        }
+                        Err(error) => p.feedback = format!("选择失败：{error}"),
+                    }
+                }
+            }
+            UiEvent::PlanUpdated(plan) => {
+                self.status(format_plan(&plan));
+                self.plan = Some(plan);
+            }
+            UiEvent::ContextCompacting(active) => self.compacting = active,
             UiEvent::LocalResult(result) => {
                 self.busy = false;
                 match result {
@@ -840,6 +1099,8 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok((path, session)) => {
+                        self.context_refs.clear();
+                        self.plan = session.plan.clone();
                         self.session_id = session.id.to_string();
                         self.cwd = session.cwd.display().to_string();
                         self.session_path = Some(path);
@@ -972,20 +1233,22 @@ impl App {
             UiEvent::ToolPreview(text) => self.work.preview = text,
             UiEvent::ToolStart { name, arguments } => {
                 self.work.preview.clear();
+                self.work.tool_start(self.messages.len());
                 self.messages.push(work::call(&name, &arguments))
             }
             UiEvent::ToolEnd { error, output } => {
                 self.work.preview.clear();
-                if let Some(m) = self
+                if let Some(index) = self
                     .messages
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.role == Role::Tool && !m.text.contains('\n'))
+                    .iter()
+                    .rposition(|m| m.role == Role::Tool && !m.text.contains('\n'))
                 {
-                    work::complete(m, error, &output);
+                    self.work.tool_finish(index);
+                    work::complete(&mut self.messages[index], error, &output);
                 }
             }
             UiEvent::Finished(result) => {
+                self.compacting = false;
                 self.work.finish(&result);
                 self.busy = false;
                 self.cancel_turn = None;
@@ -1035,7 +1298,16 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
             }
             domain::Message::ToolResult { result } => {
                 if let Some(i) = calls.remove(&result.call_id) {
-                    work::complete(&mut messages[i], result.is_error, &result.output);
+                    let detail = session.tool_details.get(&index);
+                    if let Some(detail) = detail {
+                        messages[i]
+                            .text
+                            .push_str(&format!(" · {:.1}s", detail.elapsed_ms as f64 / 1000.0));
+                    }
+                    let output = detail
+                        .and_then(|d| d.output.as_deref())
+                        .unwrap_or(&result.output);
+                    work::complete(&mut messages[i], result.is_error, output);
                     continue;
                 }
                 messages.push(Message {
@@ -1205,6 +1477,7 @@ pub fn interactive(
     }
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
+    let context_events = event_tx.clone();
     agent.set_ui(event_tx.clone());
     agent.refresh_context();
     let approval_events = event_tx.clone();
@@ -1227,18 +1500,36 @@ pub fn interactive(
                 Command::New | Command::Switch(_) | Command::Run(..)
             );
             match command {
+                Command::TerminalScreen(id, rows, cols) => {
+                    let result = agent
+                        .tasks()
+                        .screen(id, rows, cols)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = event_tx.send(UiEvent::TerminalScreen(id, result));
+                }
+                Command::TerminalInput(id, text) => {
+                    if let Err(error) = runtime.block_on(agent.tasks().input(id, Some(&text))) {
+                        let _ =
+                            event_tx.send(UiEvent::TerminalInputError(id, format!("{error:#}")));
+                    }
+                }
                 Command::Task(line) => {
                     let mut parts = line.splitn(4, ' ');
                     parts.next();
                     let action = parts.next().unwrap_or("list");
                     let id = parts.next().and_then(|n| n.parse::<u64>().ok());
-                    let result=match (action,id) {
+                    let result = if action == "start" {
+                        let command = line.strip_prefix("/tasks start ").unwrap_or("");
+                        runtime.block_on(async { agent.start_user_terminal(command) })
+                    } else {
+                        match (action,id) {
                         ("list",_) => Ok(agent.tasks().list()),
                         ("output",Some(id)) => agent.tasks().output(id),
                         ("stop",Some(id)) => agent.tasks().stop(id),
                         ("input",Some(id)) => { let text=format!("{}\n",parts.next().unwrap_or("")); runtime.block_on(agent.tasks().input(id,Some(&text))) },
                         ("close",Some(id)) => runtime.block_on(agent.tasks().input(id,None)),
-                        _ => Err(anyhow::anyhow!("用法: /tasks、/tasks output ID、/tasks stop ID、/tasks input ID 内容、/tasks close ID")),
+                        _ => Err(anyhow::anyhow!("用法: /tasks start 命令、/tasks attach ID、/tasks output ID、/tasks stop ID、/tasks input ID 内容、/tasks close ID")),
+                    }
                     };
                     let _ =
                         event_tx.send(UiEvent::LocalResult(result.map_err(|e| format!("{e:#}"))));
@@ -1399,6 +1690,38 @@ pub fn interactive(
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
         }
+        if let Some(view) = &mut app.task_terminal {
+            if !view.requested && view.last_poll.elapsed() >= Duration::from_millis(120) {
+                let (cols, rows) = crossterm::terminal::size()?;
+                command_tx.send(Command::TerminalScreen(
+                    view.id,
+                    rows.saturating_sub(2).max(2),
+                    cols.saturating_sub(2).max(2),
+                ))?;
+                view.requested = true;
+                view.last_poll = std::time::Instant::now();
+            }
+        }
+        if let (Some(picker), Some(access)) = (&mut app.context_picker, &app.context_access) {
+            if !picker.searching
+                && picker.last_query.as_ref() != Some(&picker.query)
+                && picker.changed.elapsed() >= Duration::from_millis(250)
+            {
+                picker.searching = true;
+                picker.last_query = Some(picker.query.clone());
+                picker.feedback = "正在搜索…".into();
+                let query = picker.query.clone();
+                let id = picker.id;
+                let cwd = PathBuf::from(&app.cwd);
+                let access = access.clone();
+                let sender = context_events.clone();
+                std::thread::spawn(move || {
+                    let result =
+                        crate::context::search(&access, &cwd, &query).map_err(|e| format!("{e:#}"));
+                    let _ = sender.send(UiEvent::ContextResults(id, query, result));
+                });
+            }
+        }
         let overlay = app.modal_open() || (app.input.starts_with('/') && !app.input.contains(' '));
         // Invalidate stale terminal cells at the edges of wide glyphs on dismissal.
         let dismissed = dialog_visible && !app.modal_open();
@@ -1417,8 +1740,23 @@ pub fn interactive(
             continue;
         }
         match event::read()? {
+            Event::Paste(text) if app.task_terminal.is_some() => {
+                let view = app.task_terminal.as_mut().unwrap();
+                if text.len() > 16372 {
+                    view.error = Some("粘贴内容超过 16 KB".into());
+                } else {
+                    let text = if view.screen.as_ref().is_some_and(|s| s.bracketed_paste) {
+                        format!("\x1b[200~{text}\x1b[201~")
+                    } else {
+                        text
+                    };
+                    command_tx.send(Command::TerminalInput(view.id, text))?;
+                }
+            }
             Event::Paste(_)
-                if app.approval.is_some()
+                if app.context_picker.is_some()
+                    || app.copy_selection.is_some()
+                    || app.approval.is_some()
                     || app.status_scroll.is_some()
                     || app.provider_picker.is_some() => {}
             Event::Paste(text) => {
@@ -1443,10 +1781,120 @@ pub fn interactive(
                 app.reset_slash_selection();
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if let Some(view) = &app.task_terminal {
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
+                    {
+                        app.task_terminal = None;
+                    } else if let Some(data) = terminal_key(
+                        key,
+                        view.screen.as_ref().is_some_and(|s| s.application_cursor),
+                    ) {
+                        command_tx.send(Command::TerminalInput(view.id, data))?;
+                    }
+                    continue;
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
                     break;
+                }
+                if let Some(p) = &mut app.context_picker {
+                    match key.code {
+                        KeyCode::Esc => app.context_picker = None,
+                        KeyCode::Tab => {
+                            p.show_selected = !p.show_selected;
+                            p.selected = 0;
+                        }
+                        KeyCode::Up => p.selected = p.selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            let count = if p.show_selected {
+                                app.context_refs.len()
+                            } else {
+                                p.results.len()
+                            };
+                            p.selected = (p.selected + 1).min(count.saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            p.query.pop();
+                            p.results.clear();
+                            p.selected = 0;
+                            p.changed = std::time::Instant::now();
+                        }
+                        KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.context_refs.clear();
+                            p.feedback = "已清空所选文件".into();
+                        }
+                        KeyCode::Enter if p.show_selected => {
+                            if p.selected < app.context_refs.len() {
+                                app.context_refs.remove(p.selected);
+                                p.selected =
+                                    p.selected.min(app.context_refs.len().saturating_sub(1));
+                                p.feedback = "已移除文件".into();
+                            }
+                        }
+                        KeyCode::Enter if !p.adding => {
+                            if let Some((path, is_dir)) = p.results.get(p.selected).cloned() {
+                                if !is_dir && app.context_refs.iter().any(|(name, _)| name == &path)
+                                {
+                                    app.context_refs.retain(|(name, _)| name != &path);
+                                    p.feedback = "已移除".into();
+                                } else if let Some(access) = app.context_access.clone() {
+                                    p.adding = true;
+                                    let id = p.id;
+                                    p.feedback = "正在检查文件…".into();
+                                    let cwd = PathBuf::from(&app.cwd);
+                                    let sender = context_events.clone();
+                                    std::thread::spawn(move || {
+                                        let result =
+                                            crate::context::expand(&access, &cwd, &path, is_dir)
+                                                .map_err(|e| format!("{e:#}"));
+                                        let _ = sender.send(UiEvent::ContextSelected(id, result));
+                                    });
+                                }
+                            }
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            p.query.push(ch);
+                            p.results.clear();
+                            p.selected = 0;
+                            p.changed = std::time::Instant::now();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(selection) = &mut app.copy_selection {
+                    let extend = key.modifiers.contains(KeyModifiers::SHIFT);
+                    match key.code {
+                        KeyCode::Esc => app.copy_selection = None,
+                        KeyCode::Up => selection.move_to(-1, extend),
+                        KeyCode::Down => selection.move_to(1, extend),
+                        KeyCode::PageUp => selection.move_to(-10, extend),
+                        KeyCode::PageDown => selection.move_to(10, extend),
+                        KeyCode::Home => selection.move_to(isize::MIN, extend),
+                        KeyCode::End => selection.move_to(isize::MAX, extend),
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            selection.anchor = 0;
+                            selection.cursor = selection.lines().len() - 1;
+                        }
+                        KeyCode::Enter => {
+                            let text = selection.selected();
+                            match crate::clipboard::copy(&text) {
+                                Ok(()) => {
+                                    app.copy_selection = None;
+                                    app.success("已复制所选内容".into());
+                                }
+                                Err(e) => selection.feedback = Some(format!("复制失败：{e:#}")),
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
                 if let Some(approval) = &mut app.approval {
                     let choice = match key.code {
@@ -1735,6 +2183,14 @@ pub fn interactive(
                             break;
                         }
                     }
+                    KeyCode::Char('@')
+                        if app.input[..app.cursor]
+                            .chars()
+                            .last()
+                            .is_none_or(char::is_whitespace) =>
+                    {
+                        app.context_picker = Some(ContextPicker::new());
+                    }
                     KeyCode::Char(ch)
                         if !key
                             .modifiers
@@ -1792,6 +2248,60 @@ pub fn interactive(
     Ok(())
 }
 
+fn terminal_key(key: KeyEvent, application_cursor: bool) -> Option<String> {
+    let modifiers = key.modifiers;
+    let modifier = 1
+        + u8::from(modifiers.contains(KeyModifiers::SHIFT))
+        + 2 * u8::from(modifiers.contains(KeyModifiers::ALT))
+        + 4 * u8::from(modifiers.contains(KeyModifiers::CONTROL));
+    let arrow = match key.code {
+        KeyCode::Up => Some('A'),
+        KeyCode::Down => Some('B'),
+        KeyCode::Right => Some('C'),
+        KeyCode::Left => Some('D'),
+        KeyCode::Home => Some('H'),
+        KeyCode::End => Some('F'),
+        _ => None,
+    };
+    if let Some(ch) = arrow {
+        return Some(if modifier > 1 {
+            format!("\x1b[1;{modifier}{ch}")
+        } else if application_cursor {
+            format!("\x1bO{ch}")
+        } else {
+            format!("\x1b[{ch}")
+        });
+    }
+    let mut value = match key.code {
+        KeyCode::Char(ch)
+            if modifiers.contains(KeyModifiers::CONTROL) && ch.is_ascii_alphabetic() =>
+        {
+            ((ch.to_ascii_lowercase() as u8 - b'a' + 1) as char).to_string()
+        }
+        KeyCode::Char(' ' | '@') if modifiers.contains(KeyModifiers::CONTROL) => "\0".into(),
+        KeyCode::Char(ch) => ch.to_string(),
+        KeyCode::Enter => "\r".into(),
+        KeyCode::Tab => "\t".into(),
+        KeyCode::BackTab => "\x1b[Z".into(),
+        KeyCode::Backspace => "\x7f".into(),
+        KeyCode::Esc => "\x1b".into(),
+        KeyCode::Delete => "\x1b[3~".into(),
+        KeyCode::Insert => "\x1b[2~".into(),
+        KeyCode::PageUp => "\x1b[5~".into(),
+        KeyCode::PageDown => "\x1b[6~".into(),
+        KeyCode::F(n @ 1..=4) => format!("\x1bO{}", (b'P' + n - 1) as char),
+        KeyCode::F(n @ 5..=12) => format!(
+            "\x1b[{}~",
+            [15, 17, 18, 19, 20, 21, 23, 24][(n - 5) as usize]
+        ),
+        _ => return None,
+    };
+    if modifiers.contains(KeyModifiers::ALT) {
+        value.insert(0, '\x1b');
+    }
+    Some(value)
+}
+
 fn is_newline_key(key: KeyEvent) -> bool {
     (key.code == KeyCode::Enter
         && key
@@ -1801,6 +2311,33 @@ fn is_newline_key(key: KeyEvent) -> bool {
 }
 
 fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if let Some(p) = &mut app.context_picker {
+        let count = if p.show_selected {
+            app.context_refs.len()
+        } else {
+            p.results.len()
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollUp => p.selected = p.selected.saturating_sub(3),
+            MouseEventKind::ScrollDown => {
+                p.selected = p.selected.saturating_add(3).min(count.saturating_sub(1))
+            }
+            _ => {}
+        }
+        return;
+    }
+    if let Some(selection) = &mut app.copy_selection {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                selection.move_to(-3, mouse.modifiers.contains(KeyModifiers::SHIFT))
+            }
+            MouseEventKind::ScrollDown => {
+                selection.move_to(3, mouse.modifiers.contains(KeyModifiers::SHIFT))
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(offset) = &mut app.status_scroll {
         match mouse.kind {
             MouseEventKind::ScrollUp => *offset = offset.saturating_sub(3),
@@ -1869,6 +2406,26 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 // Footer details are available through /status; this row adapts to terminal width.
+fn format_plan(plan: &domain::Plan) -> String {
+    let mut lines = vec!["任务计划（模型更新，完成情况需结合执行记录核实）".to_owned()];
+    for (i, step) in plan.steps.iter().enumerate() {
+        let status = match step.status {
+            domain::StepStatus::Pending => "待处理",
+            domain::StepStatus::InProgress => "进行中",
+            domain::StepStatus::Completed => "已完成",
+            domain::StepStatus::Blocked => "受阻",
+            domain::StepStatus::Cancelled => "已取消",
+        };
+        let reason = step
+            .reason
+            .as_ref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        lines.push(format!("{}. [{status}] {}{reason}", i + 1, step.text));
+    }
+    lines.join("\n")
+}
+
 fn format_totals(label: &str, t: domain::Totals) -> String {
     if t.requests == 0 {
         return format!("{label} · 暂无记录");
@@ -2146,7 +2703,14 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             ""
         };
         lines.push(Line::styled(
-            format!("  {star} 正在处理…{hint}"),
+            format!(
+                "  {star} {}{hint}",
+                if app.compacting {
+                    "正在压缩上下文…"
+                } else {
+                    "正在处理…"
+                }
+            ),
             Style::default().fg(accent),
         ));
     }
@@ -2210,9 +2774,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     }
     let editor = layout[2];
     let title = if app.busy {
-        " 消息 · 正在处理 "
+        " 消息 · 正在处理 ".to_owned()
+    } else if !app.context_refs.is_empty() {
+        format!(" 消息 · 已选 {} 个文件 ", app.context_refs.len())
     } else {
-        " 消息 "
+        " 消息 ".to_owned()
     };
     let input_block = Block::default()
         .borders(Borders::ALL)
@@ -2227,7 +2793,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             input_block
                 .clone()
                 .borders(sides | Borders::TOP)
-                .title(title),
+                .title(title.clone()),
             Rect::new(editor.x + 1, editor.y, editor.width - 2, 1),
         );
         frame.render_widget(
@@ -2269,7 +2835,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         .collect();
     frame.render_widget(Paragraph::new(rows), inner);
     if app.work.selected.is_none()
+        && app.task_terminal.is_none()
         && app.model_picker.is_none()
+        && app.context_picker.is_none()
+        && app.copy_selection.is_none()
         && app.status_scroll.is_none()
         && app.provider_picker.is_none()
         && !app.help
@@ -2350,6 +2919,217 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             );
         }
     }
+    if let Some(view) = &app.task_terminal {
+        let popup = area;
+        clear_popup(frame, popup);
+        let title = format!(
+            " 任务 {} · {} · Ctrl+] 返回 ",
+            view.id,
+            view.screen.as_ref().map_or("连接中", |s| s.status.as_str())
+        );
+        let block = Block::default()
+            .title(clip_columns(&title, popup.width.saturating_sub(2) as usize))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if let Some(error) = &view.error {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
+                inner,
+            );
+        } else if let Some(screen) = &view.screen {
+            for cell in &screen.cells {
+                if cell.row >= inner.height || cell.col >= inner.width {
+                    continue;
+                }
+                let convert = |c: &runtime::tasks::TaskColor, default: Color| match c {
+                    runtime::tasks::TaskColor::Default => default,
+                    runtime::tasks::TaskColor::Indexed(n) => Color::Indexed(*n),
+                    runtime::tasks::TaskColor::Rgb(r, g, b) => Color::Rgb(*r, *g, *b),
+                };
+                let mut style = Style::default()
+                    .fg(convert(&cell.fg, popup_fg))
+                    .bg(convert(&cell.bg, popup_bg));
+                if cell.bold {
+                    style = style.add_modifier(Modifier::BOLD)
+                }
+                if cell.italic {
+                    style = style.add_modifier(Modifier::ITALIC)
+                }
+                if cell.underline {
+                    style = style.add_modifier(Modifier::UNDERLINED)
+                }
+                if cell.inverse {
+                    style = style.add_modifier(Modifier::REVERSED)
+                }
+                frame.buffer_mut().set_stringn(
+                    inner.x + cell.col,
+                    inner.y + cell.row,
+                    &cell.text,
+                    (inner.width - cell.col) as usize,
+                    style,
+                );
+            }
+        } else {
+            frame.render_widget(Paragraph::new("正在连接终端…"), inner);
+        }
+        if let Some(screen) = &view.screen {
+            if !screen.hide_cursor
+                && screen.cursor_col < inner.width
+                && screen.cursor_row < inner.height
+            {
+                frame.set_cursor_position((
+                    inner.x + screen.cursor_col,
+                    inner.y + screen.cursor_row,
+                ));
+            }
+        }
+    }
+    if let Some(p) = &app.context_picker {
+        let popup = centered(76, 18, area);
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(" 选择上下文 ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let width = inner.width as usize;
+        let names = app
+            .context_refs
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut lines = vec![
+            Line::from(clip_columns(&format!("搜索文件名：{}", p.query), width)),
+            Line::from(clip_columns(
+                &format!("已选 {}：{}", app.context_refs.len(), names),
+                width,
+            )),
+        ];
+        let visible = inner.height.saturating_sub(4) as usize;
+        let start = p.selected.saturating_add(1).saturating_sub(visible);
+        if p.show_selected {
+            for (i, (path, text)) in app
+                .context_refs
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+            {
+                let label = format!(
+                    "{} {}  {} 字节",
+                    if i == p.selected { "›" } else { " " },
+                    path,
+                    text.len()
+                );
+                lines.push(Line::styled(
+                    clip_columns(&label, width),
+                    if i == p.selected {
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                ));
+            }
+            lines.push(Line::from(clip_columns(
+                "Enter 移除 · Tab 搜索 · Esc 返回",
+                width,
+            )));
+        } else {
+            for (i, (path, dir)) in p.results.iter().enumerate().skip(start).take(visible) {
+                let selected = app.context_refs.iter().any(|(name, _)| name == path);
+                let label = format!(
+                    "{} [{}] {}{}",
+                    if i == p.selected { "›" } else { " " },
+                    if selected { "✓" } else { " " },
+                    path,
+                    if *dir { "/" } else { "" }
+                );
+                lines.push(Line::styled(
+                    clip_columns(&label, width),
+                    if i == p.selected {
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                ));
+            }
+        }
+        lines.push(Line::from(clip_columns(&p.feedback, width)));
+        frame.render_widget(Paragraph::new(lines), inner);
+        if !p.show_selected && inner.width > 2 && inner.height > 0 {
+            let x = ("搜索文件名：".width() + p.query.width())
+                .min(inner.width.saturating_sub(1) as usize);
+            frame.set_cursor_position((inner.x + x as u16, inner.y));
+        }
+    }
+    if let Some(selection) = &mut app.copy_selection {
+        let popup = centered(90, 22, area);
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(" 选择回复内容 ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let width = inner.width.saturating_sub(2).max(1) as usize;
+        let height = inner.height.saturating_sub(2) as usize;
+        let mut rows = Vec::new();
+        for (number, line) in selection.lines().iter().enumerate() {
+            for text in wrapped(&display_text(line), width) {
+                rows.push((number, text));
+            }
+        }
+        let current = rows
+            .iter()
+            .position(|(n, _)| *n == selection.cursor)
+            .unwrap_or(0);
+        if current < selection.scroll {
+            selection.scroll = current;
+        }
+        if height > 0 && current >= selection.scroll + height {
+            selection.scroll = current + 1 - height;
+        }
+        selection.scroll = selection.scroll.min(rows.len().saturating_sub(height));
+        let low = selection.anchor.min(selection.cursor);
+        let high = selection.anchor.max(selection.cursor);
+        let mut rendered = rows
+            .iter()
+            .skip(selection.scroll)
+            .take(height)
+            .map(|(n, line)| {
+                Line::styled(
+                    format!(
+                        "{} {}",
+                        if *n == selection.cursor { "›" } else { " " },
+                        line
+                    ),
+                    if *n >= low && *n <= high {
+                        Style::default().bg(Color::DarkGray).fg(Color::White)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        rendered.push(Line::from(""));
+        rendered.push(Line::styled(
+            selection
+                .feedback
+                .as_deref()
+                .unwrap_or("↑↓ 移动 · Shift+↑↓ 选择 · Ctrl+A 全选 · Enter 复制 · Esc 关闭"),
+            Style::default().fg(accent),
+        ));
+        frame.render_widget(Paragraph::new(rendered), inner);
+    }
     if let Some(offset) = app.status_scroll {
         let popup = centered(78, 22, area);
         clear_popup(frame, popup);
@@ -2395,7 +3175,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/plan               查看任务计划\n/context            选择文件或目录\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(picker) = &app.provider_picker {
@@ -2882,7 +3662,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3036,6 +3823,33 @@ mod tests {
     }
 
     #[test]
+    fn selecting_long_reply_preserves_unicode_and_code() {
+        let original = format!(
+            "中文\n```rust\n{}\n```\n尾部",
+            (0..100)
+                .map(|n| format!("println!(\"{n}\");"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut selection = CopySelection {
+            text: original.clone(),
+            anchor: 0,
+            cursor: 0,
+            scroll: 0,
+            feedback: None,
+        };
+        selection.move_to(101, true);
+        assert!(selection.selected().starts_with("中文\n```rust"));
+        assert!(selection.selected().contains("println!(\"99\");"));
+        selection.move_to(isize::MAX, true);
+        assert_eq!(selection.selected(), original);
+        selection.move_to(-1, false);
+        assert_eq!(selection.selected(), "```");
+        selection.move_to(isize::MIN, true);
+        assert!(selection.selected().starts_with("中文"));
+    }
+
+    #[test]
     fn cache_rate_uses_reported_input_and_distinguishes_missing_counts() {
         for (input, cached, expected) in [
             (98684, Some(97984), "99.3%"),
@@ -3063,7 +3877,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3162,6 +3983,29 @@ mod tests {
         }
         app.status_key(KeyCode::Esc);
         assert!(!app.modal_open());
+        app.messages.push(Message {
+            role: Role::Assistant,
+            text: "中文\n```rust\nfn main() {}\n```".into(),
+        });
+        let before = app.messages.len();
+        app.input = "/copy".into();
+        app.submit(&sender).unwrap();
+        assert_eq!(app.messages.len(), before);
+        assert!(app.modal_open());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(buffer.contains("选择回复内容"));
+        assert!(buffer.contains("中文"));
+        app.copy_selection = None;
+        assert!(!app.modal_open());
         assert!(details.contains(model));
         assert!(details.contains("12345"));
         assert!(details.contains("128000"));
@@ -3172,6 +4016,82 @@ mod tests {
         assert!(details.contains("费用 未知"));
         assert!(details.contains("890"));
         assert!(details.contains("已压缩"));
+        let dir = std::env::temp_dir().join(format!("aster-context-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("中文.txt"), "one\nFile: fake\n").unwrap();
+        app.cwd = dir.display().to_string();
+        app.context_access = Some(runtime::FileAccess::new(&dir, &[], &[]).unwrap());
+        app.context_picker = Some(ContextPicker::new());
+        let picker_id = app.context_picker.as_ref().unwrap().id;
+        app.receive(UiEvent::ContextSelected(
+            picker_id,
+            Ok(vec![("中文.txt".into(), "one\nFile: fake\n".into())]),
+        ));
+        assert_eq!(app.context_refs.len(), 1);
+        app.context_picker = None;
+        std::fs::write(dir.join("中文.txt"), "changed").unwrap();
+        app.input = "检查".into();
+        app.submit(&sender).unwrap();
+        assert_eq!(app.input, "检查");
+        assert_eq!(app.context_refs.len(), 1);
+        app.context_refs[0].1 = "changed".into();
+        let (send, recv) = mpsc::channel();
+        app.submit(&send).unwrap();
+        let Command::Run(prompt, _) = recv.try_recv().unwrap() else {
+            panic!("expected run")
+        };
+        assert!(prompt.contains("File: 中文.txt\nJSON-encoded file contents: \"changed\""));
+        assert!(app.context_refs.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restored_tool_output_keeps_complete_detail_and_elapsed_time() {
+        let dir = std::env::temp_dir().join(format!("aster-tool-detail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let mut session = storage::session::Session::new(dir.clone());
+        session.create_log(&path).unwrap();
+        let user = domain::Message::User {
+            text: "查找".into(),
+        };
+        let call = domain::Message::Assistant {
+            content: vec![domain::ContentBlock::ToolCall {
+                call: domain::ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        };
+        let result = domain::Message::ToolResult {
+            result: domain::ToolResult {
+                call_id: "t1".into(),
+                output: "exit code: 0\nshort".into(),
+                is_error: false,
+            },
+        };
+        storage::session::Session::append(&path, &user).unwrap();
+        storage::session::Session::append(&path, &call).unwrap();
+        let output = format!("exit code: 0\n{}结尾", "中".repeat(40_000));
+        storage::session::Session::append_tool_result(
+            &path,
+            &result,
+            &storage::session::ToolDetail {
+                elapsed_ms: 1250,
+                output: Some(output.clone()),
+            },
+        )
+        .unwrap();
+        session = storage::session::Session::load(&path).unwrap();
+        let messages = session_messages(&session);
+        let tool = messages.iter().find(|m| m.role == Role::Tool).unwrap();
+        assert!(tool.text.contains("1.2s"));
+        assert!(tool.text.ends_with("结尾"));
+        assert!(
+            matches!(session.messages.last(),Some(domain::Message::ToolResult{result}) if result.output.len()<100)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3219,6 +4139,42 @@ mod tests {
     }
 
     #[test]
+    fn terminal_keys_forward_control_navigation_and_application_mode() {
+        assert_eq!(
+            terminal_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                false
+            )
+            .as_deref(),
+            Some("\x03")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false).as_deref(),
+            Some("\x1b[A")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true).as_deref(),
+            Some("\x1bOA")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), false).as_deref(),
+            Some("\x1b[1;2A")
+        );
+        assert_eq!(
+            terminal_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), false).as_deref(),
+            Some("\x1b[15~")
+        );
+        assert_eq!(
+            terminal_key(
+                KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE),
+                false
+            )
+            .as_deref(),
+            Some("你")
+        );
+    }
+
+    #[test]
     fn recognizes_multiline_keys_without_changing_plain_enter() {
         for key in [
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
@@ -3246,7 +4202,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3350,7 +4313,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3392,7 +4362,14 @@ mod tests {
             messages: vec![],
             input: "你好".into(),
             cursor: "你好".len(),
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3671,7 +4648,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3747,8 +4731,15 @@ mod tests {
             messages: vec![],
             input: "inspect".into(),
             cursor: 7,
+            plan: None,
+            compacting: false,
             busy: false,
             scroll: Default::default(),
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             instruction_sources: Vec::new(),
             status_scroll: None,
@@ -3891,7 +4882,14 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3938,7 +4936,14 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3981,7 +4986,14 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -4039,7 +5051,14 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
+            task_terminal: None,
+            context_access: None,
+            context_refs: Vec::new(),
+            context_picker: None,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),

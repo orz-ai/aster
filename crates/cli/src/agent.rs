@@ -96,6 +96,9 @@ impl Agent {
         }
         self.inner.turn_cancellable(prompt, cancel).await
     }
+    pub fn start_user_terminal(&mut self, command: &str) -> Result<String> {
+        self.inner.start_user_terminal(command)
+    }
     pub fn tasks(&mut self) -> &mut runtime::tasks::Tasks {
         self.inner.tasks()
     }
@@ -133,6 +136,9 @@ impl Agent {
             .as_ref()
             .and_then(|s| self.config.context_window(s));
         self.inner.set_context_window(tokens.or(metadata));
+    }
+    pub fn file_access(&self) -> Option<runtime::FileAccess> {
+        self.inner.file_access()
     }
     pub fn set_file_access(&mut self, access: runtime::FileAccess) {
         self.inner.set_file_access(access);
@@ -258,6 +264,24 @@ pub(crate) fn provider_for(
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
     Arc::new(move |event| match event {
+        AgentEvent::PlanUpdated(plan) => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::PlanUpdated(plan));
+            } else if json_mode {
+                println!("{}", json!({"type":"plan_updated","plan":plan}));
+            } else {
+                eprintln!("计划已更新：{} 项", plan.steps.len());
+            }
+        }
+        AgentEvent::ContextCompacting(active) => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::ContextCompacting(active));
+            } else if json_mode {
+                println!("{}", json!({"type":"context_compacting","active":active}));
+            } else if active {
+                eprintln!("正在压缩上下文…");
+            }
+        }
         AgentEvent::ContextUsage {
             billing,
             estimated_tokens,

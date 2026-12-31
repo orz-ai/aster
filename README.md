@@ -119,6 +119,8 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 
 **Project instructions**. Aster loads the optional user file `$ASTER_HOME/AGENTS.md` (default `~/.aster/AGENTS.md`) only when its path is already readable. It never grants access to your home or credentials automatically. It then walks from the nearest Git root inside the allowed read tree (otherwise the readable root) to the working directory. Entering a child scope through a file tool, a search directory or an explicit path loads that directory’s `AGENTS.md` for the turn. More specific rules take priority only in their subtree. If a file change discovers new instructions, Aster defers the change so the model can review them before retrying. Missing, ignored or unauthorized instructions are skipped. Open `/status` to inspect sources.
 
+**Choose context in chat**. Type `@` at the start of a word or run `/context` to search. Enter adds a file or a directory, Tab opens the selected list, Enter removes a selected file, and Esc returns to the editor. The editor shows the selected count. Each file is checked again before sending, and a changed or inaccessible file must be selected again. Directories must contain at most 20 readable UTF-8 files, each at most 100 KB, and a request may include at most 200 KB total. Search shows up to 200 results per query. All paths obey the read roots and ignore rules.
+
 **Native search**. Use `glob` with `{"pattern":"**/*.rs"}` or `grep` with `{"pattern":"fn main","glob":"**/*.rs"}`. Both accept a directory `path` (default `.`), `limit` (50 by default, maximum 200) and `offset`. Pass `next_offset` back as `offset` until null. Results are sorted by directory traversal and paged by matches. Regex search returns one excerpt per matching line (1-based, up to 400 characters). Binary, unreadable or non-UTF-8 files and files over 2 MiB are skipped and counted.
 
 **Context exclusions**. From the outermost allowed read root, Aster applies defaults, then each directory’s `.gitignore` and `.asterignore` in that order. Git-style patterns closer to the file win. Use `!.env.example` to include a sample. Re-include excluded parent directories first. Defaults skip `.env`, `.env.*`, `.git/`, `.aster/`, `node_modules/`, `target/`, `dist/`, `build/`, `.venv/` and `__pycache__/`. Ignored reads report the rule, including explicit references. Negation cannot grant access. File reads reject symbolic links.
@@ -218,11 +220,23 @@ The workspace is organized into six crates:
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
 
+### Task plans
+
+The agent can create and update a plan with `update_plan`. Each step is pending, in progress, completed, blocked or cancelled. Blocked steps include a reason, and only one step can be in progress. Use `/plan` to view the latest plan. Plans are saved in the session and included in the context after compaction. A stopped or failed turn marks in-progress work blocked, so inspect actual changes before resuming.
+
+### Copy a reply
+
+Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
+
+### Tool output
+
+Expand a tool call in the execution record to inspect its output and elapsed time. Live foreground command output is kept up to 1 MiB and marked when truncated. The model receives up to 100 KB. Expandable output is saved in the session, including after reopening. Tool output may contain sensitive data and is not redacted.
+
 ### Background tasks
 
-Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. The tools write to a pipe, not a terminal, so programs requiring a TTY are not supported.
+Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. Add `tty: true` together with `background: true` to allocate a virtual terminal for terminal applications.
 
-In the interactive CLI, `/tasks` lists tasks, `/tasks output ID` shows the last 128 KiB, `/tasks input ID text` writes a line, `/tasks close ID` closes stdin, and `/tasks stop ID` stops it. Include a newline in agent input when a command waits for a line. Tasks end on timeout, session switch, new session or normal exit. Aster reports cleanup failures. Detached descendants can survive and require manual inspection.
+In the interactive CLI, `/tasks start nano notes.txt` starts a terminal task and `/tasks attach 1` opens it. Keyboard input, colors and resizing are forwarded. Ctrl+] detaches without stopping the task. Mouse input and some advanced terminal protocols are not forwarded. Direct starts obey `--approval deny` and require the `bash` tool. `/tasks` lists tasks, `/tasks output ID` shows the last 128 KiB, `/tasks input ID text` writes a line, `/tasks close ID` closes stdin, and `/tasks stop ID` stops it. Include a newline in agent input when a command waits for a line. Tasks end on timeout, session switch, new session or normal exit. Aster reports cleanup failures. Detached descendants can survive and require manual inspection.
 
 ### File review
 

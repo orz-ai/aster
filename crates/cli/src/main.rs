@@ -1,8 +1,10 @@
 mod activity;
 mod agent;
 mod chatgpt;
+mod clipboard;
 #[cfg(windows)]
 mod console_encoding;
+mod context;
 #[cfg(any(windows, test))]
 mod git_bash;
 mod markdown;
@@ -276,6 +278,7 @@ fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String
                 "edit".into(),
                 "apply_patch".into(),
                 "bash".into(),
+                "update_plan".into(),
                 "task_list".into(),
                 "task_output".into(),
                 "task_input".into(),
@@ -292,6 +295,7 @@ fn select_tools(tools: Option<Vec<String>>, no_tools: bool) -> Result<Vec<String
             "edit",
             "apply_patch",
             "bash",
+            "update_plan",
             "task_list",
             "task_output",
             "task_input",

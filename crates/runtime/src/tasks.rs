@@ -1,4 +1,6 @@
+mod pty;
 use anyhow::{bail, Context, Result};
+pub use pty::{TaskCell, TaskColor, TaskScreen};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -22,12 +24,14 @@ struct Entry {
     state: Arc<Mutex<State>>,
     input: mpsc::Sender<Input>,
     cancel: Option<oneshot::Sender<()>>,
+    master: Option<Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>>,
 }
 #[derive(Default)]
 struct State {
     output: Vec<u8>,
     status: Option<String>,
     truncated: bool,
+    terminal: Option<vt100::Parser>,
 }
 enum Input {
     Data(String),
@@ -35,6 +39,7 @@ enum Input {
 }
 impl Tasks {
     pub fn start(&mut self, cwd: &Path, command: &str, timeout: u64) -> Result<String> {
+        tokio::runtime::Handle::try_current().context("启动任务需要异步运行时")?;
         if self.entries.len() >= 32 {
             self.entries
                 .retain(|_, e| e.state.lock().unwrap().status.is_none());
@@ -106,6 +111,7 @@ impl Tasks {
                 state,
                 input: tx,
                 cancel: Some(cancel_tx),
+                master: None,
             },
         );
         Ok(format!(
