@@ -1,6 +1,7 @@
 mod activity;
 mod agent;
 mod chatgpt;
+mod clipboard;
 #[cfg(windows)]
 mod console_encoding;
 #[cfg(any(windows, test))]

@@ -218,6 +218,10 @@ The workspace is organized into six crates:
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
 
+### Copy a reply
+
+Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
+
 ### Background tasks
 
 Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. The tools write to a pipe, not a terminal, so programs requiring a TTY are not supported.

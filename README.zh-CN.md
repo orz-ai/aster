@@ -219,6 +219,10 @@ GitHub Release。压缩包命名为 `Aster-v1.0.0-<目标平台>`；每次成功
 
 交互模式和 `ask` 都使用编码 Agent；`ask` 使用全新的内存会话。内存会话不会隔离对文件系统的操作。评估用例提供 `expected` 时会比较输出；未提供时，执行成功即视为通过。评估重试、批量调度和 SQLite 尚未实现。
 
+### 复制回复
+
+输入 `/copy` 打开上一条助手回复的 Markdown 原文。用 ↑↓ 按原文行移动，按住 Shift 配合 ↑↓ 或 PageUp/PageDown 扩展选区，可跨屏选择。Ctrl+A 全选，Enter 复制，Esc 关闭。鼠标滚轮可移动，终端支持时 Shift+滚轮可扩展选区。Linux 需要 `wl-copy`、`xclip` 或 `xsel`，macOS 使用 `pbcopy`，Windows 使用 PowerShell。剪贴板不可用时会显示失败原因。终端自带的鼠标选取快捷键仍可使用。
+
 ### 后台任务
 
 Agent 可通过 `bash` 的 `background: true` 启动受管理进程，与普通命令使用同样的审批。`timeout_seconds` 默认 3600 秒，最多 86400 秒。Agent 可以用 `task_list`、`task_output`、`task_input`、`task_stop` 管理任务，其中写入输入需要审批。标准输入是管道，要求交互终端（TTY）的程序暂不支持。

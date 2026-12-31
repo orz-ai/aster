@@ -207,6 +207,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/copy", "复制或选择上一条回复"),
     ("/tasks", "查看和管理后台任务"),
     ("/activity", "查看本轮操作，追加 all 查看全部"),
     ("/undo", "撤销最近一轮文件修改，不含 Shell"),
@@ -246,7 +247,36 @@ struct Message {
     text: String,
 }
 
+struct CopySelection {
+    text: String,
+    anchor: usize,
+    cursor: usize,
+    scroll: usize,
+    feedback: Option<String>,
+}
+impl CopySelection {
+    fn lines(&self) -> Vec<&str> {
+        self.text.split('\n').collect()
+    }
+    fn selected(&self) -> String {
+        let lines = self.lines();
+        let first = self.anchor.min(self.cursor).min(lines.len() - 1);
+        let last = self.anchor.max(self.cursor).min(lines.len() - 1);
+        lines[first..=last].join("\n")
+    }
+    fn move_to(&mut self, delta: isize, extend: bool) {
+        self.cursor = self
+            .cursor
+            .saturating_add_signed(delta)
+            .min(self.lines().len() - 1);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+}
+
 struct App {
+    copy_selection: Option<CopySelection>,
     work: work::Work,
     model: String,          // 当前使用的模型名，如 "gpt-4o"
     cwd: String,            // 当前工作目录（current working directory）
@@ -360,6 +390,7 @@ impl App {
 
     fn modal_open(&self) -> bool {
         self.approval.is_some()
+            || self.copy_selection.is_some()
             || self.status_scroll.is_some()
             || self.help
             || self.picker.is_some()
@@ -386,6 +417,7 @@ impl App {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: agent.instruction_sources(),
@@ -735,6 +767,25 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if prompt == "/copy" {
+            if let Some(message) = self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && !m.text.is_empty())
+            {
+                self.copy_selection = Some(CopySelection {
+                    text: message.text.clone(),
+                    anchor: 0,
+                    cursor: 0,
+                    scroll: 0,
+                    feedback: None,
+                });
+            } else {
+                self.warning("暂无可复制的回复".into());
+            }
+            return Ok(false);
+        }
         if prompt == "/status" {
             self.status_scroll = Some(0);
             return Ok(false);
@@ -1418,7 +1469,8 @@ pub fn interactive(
         }
         match event::read()? {
             Event::Paste(_)
-                if app.approval.is_some()
+                if app.copy_selection.is_some()
+                    || app.approval.is_some()
                     || app.status_scroll.is_some()
                     || app.provider_picker.is_some() => {}
             Event::Paste(text) => {
@@ -1447,6 +1499,34 @@ pub fn interactive(
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
                     break;
+                }
+                if let Some(selection) = &mut app.copy_selection {
+                    let extend = key.modifiers.contains(KeyModifiers::SHIFT);
+                    match key.code {
+                        KeyCode::Esc => app.copy_selection = None,
+                        KeyCode::Up => selection.move_to(-1, extend),
+                        KeyCode::Down => selection.move_to(1, extend),
+                        KeyCode::PageUp => selection.move_to(-10, extend),
+                        KeyCode::PageDown => selection.move_to(10, extend),
+                        KeyCode::Home => selection.move_to(isize::MIN, extend),
+                        KeyCode::End => selection.move_to(isize::MAX, extend),
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            selection.anchor = 0;
+                            selection.cursor = selection.lines().len() - 1;
+                        }
+                        KeyCode::Enter => {
+                            let text = selection.selected();
+                            match crate::clipboard::copy(&text) {
+                                Ok(()) => {
+                                    app.copy_selection = None;
+                                    app.success("已复制所选内容".into());
+                                }
+                                Err(e) => selection.feedback = Some(format!("复制失败：{e:#}")),
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
                 if let Some(approval) = &mut app.approval {
                     let choice = match key.code {
@@ -1801,6 +1881,18 @@ fn is_newline_key(key: KeyEvent) -> bool {
 }
 
 fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if let Some(selection) = &mut app.copy_selection {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                selection.move_to(-3, mouse.modifiers.contains(KeyModifiers::SHIFT))
+            }
+            MouseEventKind::ScrollDown => {
+                selection.move_to(3, mouse.modifiers.contains(KeyModifiers::SHIFT))
+            }
+            _ => {}
+        }
+        return;
+    }
     if let Some(offset) = &mut app.status_scroll {
         match mouse.kind {
             MouseEventKind::ScrollUp => *offset = offset.saturating_sub(3),
@@ -2270,6 +2362,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     frame.render_widget(Paragraph::new(rows), inner);
     if app.work.selected.is_none()
         && app.model_picker.is_none()
+        && app.copy_selection.is_none()
         && app.status_scroll.is_none()
         && app.provider_picker.is_none()
         && !app.help
@@ -2350,6 +2443,67 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             );
         }
     }
+    if let Some(selection) = &mut app.copy_selection {
+        let popup = centered(90, 22, area);
+        clear_popup(frame, popup);
+        let block = Block::default()
+            .title(" 选择回复内容 ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .style(Style::default().bg(popup_bg).fg(popup_fg));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let width = inner.width.saturating_sub(2).max(1) as usize;
+        let height = inner.height.saturating_sub(2) as usize;
+        let mut rows = Vec::new();
+        for (number, line) in selection.lines().iter().enumerate() {
+            for text in wrapped(&display_text(line), width) {
+                rows.push((number, text));
+            }
+        }
+        let current = rows
+            .iter()
+            .position(|(n, _)| *n == selection.cursor)
+            .unwrap_or(0);
+        if current < selection.scroll {
+            selection.scroll = current;
+        }
+        if height > 0 && current >= selection.scroll + height {
+            selection.scroll = current + 1 - height;
+        }
+        selection.scroll = selection.scroll.min(rows.len().saturating_sub(height));
+        let low = selection.anchor.min(selection.cursor);
+        let high = selection.anchor.max(selection.cursor);
+        let mut rendered = rows
+            .iter()
+            .skip(selection.scroll)
+            .take(height)
+            .map(|(n, line)| {
+                Line::styled(
+                    format!(
+                        "{} {}",
+                        if *n == selection.cursor { "›" } else { " " },
+                        line
+                    ),
+                    if *n >= low && *n <= high {
+                        Style::default().bg(Color::DarkGray).fg(Color::White)
+                    } else {
+                        Style::default().fg(popup_fg)
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        rendered.push(Line::from(""));
+        rendered.push(Line::styled(
+            selection
+                .feedback
+                .as_deref()
+                .unwrap_or("↑↓ 移动 · Shift+↑↓ 选择 · Ctrl+A 全选 · Enter 复制 · Esc 关闭"),
+            Style::default().fg(accent),
+        ));
+        frame.render_widget(Paragraph::new(rendered), inner);
+    }
     if let Some(offset) = app.status_scroll {
         let popup = centered(78, 22, area);
         clear_popup(frame, popup);
@@ -2395,7 +2549,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(picker) = &app.provider_picker {
@@ -2883,6 +3037,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3036,6 +3191,33 @@ mod tests {
     }
 
     #[test]
+    fn selecting_long_reply_preserves_unicode_and_code() {
+        let original = format!(
+            "中文\n```rust\n{}\n```\n尾部",
+            (0..100)
+                .map(|n| format!("println!(\"{n}\");"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut selection = CopySelection {
+            text: original.clone(),
+            anchor: 0,
+            cursor: 0,
+            scroll: 0,
+            feedback: None,
+        };
+        selection.move_to(101, true);
+        assert!(selection.selected().starts_with("中文\n```rust"));
+        assert!(selection.selected().contains("println!(\"99\");"));
+        selection.move_to(isize::MAX, true);
+        assert_eq!(selection.selected(), original);
+        selection.move_to(-1, false);
+        assert_eq!(selection.selected(), "```");
+        selection.move_to(isize::MIN, true);
+        assert!(selection.selected().starts_with("中文"));
+    }
+
+    #[test]
     fn cache_rate_uses_reported_input_and_distinguishes_missing_counts() {
         for (input, cached, expected) in [
             (98684, Some(97984), "99.3%"),
@@ -3064,6 +3246,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3162,6 +3345,29 @@ mod tests {
         }
         app.status_key(KeyCode::Esc);
         assert!(!app.modal_open());
+        app.messages.push(Message {
+            role: Role::Assistant,
+            text: "中文\n```rust\nfn main() {}\n```".into(),
+        });
+        let before = app.messages.len();
+        app.input = "/copy".into();
+        app.submit(&sender).unwrap();
+        assert_eq!(app.messages.len(), before);
+        assert!(app.modal_open());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(buffer.contains("选择回复内容"));
+        assert!(buffer.contains("中文"));
+        app.copy_selection = None;
+        assert!(!app.modal_open());
         assert!(details.contains(model));
         assert!(details.contains("12345"));
         assert!(details.contains("128000"));
@@ -3247,6 +3453,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3351,6 +3558,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3393,6 +3601,7 @@ mod tests {
             input: "你好".into(),
             cursor: "你好".len(),
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3672,6 +3881,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3749,6 +3959,7 @@ mod tests {
             cursor: 7,
             busy: false,
             scroll: Default::default(),
+            copy_selection: None,
             work: Default::default(),
             instruction_sources: Vec::new(),
             status_scroll: None,
@@ -3892,6 +4103,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3939,6 +4151,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -3982,6 +4195,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: false,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
@@ -4040,6 +4254,7 @@ mod tests {
             input: String::new(),
             cursor: 0,
             busy: true,
+            copy_selection: None,
             work: Default::default(),
             scroll: ScrollState::default(),
             instruction_sources: Vec::new(),
