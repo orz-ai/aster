@@ -96,6 +96,9 @@ impl Agent {
         }
         self.inner.turn_cancellable(prompt, cancel).await
     }
+    pub fn tasks(&mut self) -> &mut runtime::tasks::Tasks {
+        self.inner.tasks()
+    }
     pub fn undo(&mut self) -> Result<String> {
         self.inner.undo()
     }

@@ -66,6 +66,7 @@ struct ApprovalPrompt {
 }
 
 enum Command {
+    Task(String),
     Activity(bool),
     Undo,
     Run(String, tokio::sync::watch::Receiver<bool>),
@@ -206,6 +207,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/settings", "查看配置"),
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
+    ("/tasks", "查看和管理后台任务"),
     ("/activity", "查看本轮操作，追加 all 查看全部"),
     ("/undo", "撤销最近一轮文件修改，不含 Shell"),
     ("/clear", "新建会话"),
@@ -743,6 +745,9 @@ impl App {
         } else if matches!(prompt.as_str(), "/activity" | "/activity all") {
             sender.send(Command::Activity(prompt.ends_with(" all")))?;
             self.busy = true;
+        } else if prompt == "/tasks" || prompt.starts_with("/tasks ") {
+            sender.send(Command::Task(prompt.to_owned()))?;
+            self.busy = true;
         } else if prompt == "/undo" {
             sender.send(Command::Undo)?;
             self.busy = true;
@@ -1215,13 +1220,29 @@ pub fn interactive(
             receiver.await.unwrap_or(runtime::ApprovalDecision::Deny)
         })
     }));
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             let update_sources = matches!(
                 &command,
                 Command::New | Command::Switch(_) | Command::Run(..)
             );
             match command {
+                Command::Task(line) => {
+                    let mut parts = line.splitn(4, ' ');
+                    parts.next();
+                    let action = parts.next().unwrap_or("list");
+                    let id = parts.next().and_then(|n| n.parse::<u64>().ok());
+                    let result=match (action,id) {
+                        ("list",_) => Ok(agent.tasks().list()),
+                        ("output",Some(id)) => agent.tasks().output(id),
+                        ("stop",Some(id)) => agent.tasks().stop(id),
+                        ("input",Some(id)) => { let text=format!("{}\n",parts.next().unwrap_or("")); runtime.block_on(agent.tasks().input(id,Some(&text))) },
+                        ("close",Some(id)) => runtime.block_on(agent.tasks().input(id,None)),
+                        _ => Err(anyhow::anyhow!("用法: /tasks、/tasks output ID、/tasks stop ID、/tasks input ID 内容、/tasks close ID")),
+                    };
+                    let _ =
+                        event_tx.send(UiEvent::LocalResult(result.map_err(|e| format!("{e:#}"))));
+                }
                 Command::Activity(all) => {
                     let _ = event_tx.send(UiEvent::LocalResult(Ok(crate::activity::report(
                         agent.session(),
@@ -1234,11 +1255,19 @@ pub fn interactive(
                     ));
                 }
                 Command::New => {
+                    let task_report = runtime.block_on(agent.tasks().shutdown());
+                    if task_report != "暂无任务" {
+                        let _ = event_tx.send(UiEvent::Warning(task_report));
+                    }
                     agent.clear();
                     let _ =
                         event_tx.send(UiEvent::SessionInfo(agent.session().id.to_string(), None));
                 }
                 Command::Switch(path) => {
+                    let task_report = runtime.block_on(agent.tasks().shutdown());
+                    if task_report != "暂无任务" {
+                        let _ = event_tx.send(UiEvent::Warning(task_report));
+                    }
                     let result = agent
                         .switch_session(&path)
                         .map(|()| (path, agent.session().clone()))
@@ -1332,6 +1361,10 @@ pub fn interactive(
             if update_sources {
                 let _ = event_tx.send(UiEvent::InstructionSources(agent.instruction_sources()));
             }
+        }
+        let report = runtime.block_on(agent.tasks().shutdown());
+        if report != "暂无任务" {
+            eprintln!("{report}");
         }
     });
     #[cfg(windows)]
@@ -1748,6 +1781,14 @@ pub fn interactive(
             _ => {}
         }
     }
+    app.stop_turn();
+    drop(app);
+    drop(command_tx);
+    drop(event_rx);
+    drop(screen);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("任务清理线程异常退出"))?;
     Ok(())
 }
 
@@ -2354,7 +2395,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(picker) = &app.provider_picker {

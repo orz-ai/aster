@@ -218,6 +218,12 @@ The workspace is organized into six crates:
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
 
+### Background tasks
+
+Set `background: true` on the `bash` tool to start a managed process. It requires the same command approval as a foreground command. `timeout_seconds` defaults to 3600 and is limited to 86400 seconds. Use `task_list`, `task_output`, `task_input` and `task_stop` from the agent. Task input requires approval. The tools write to a pipe, not a terminal, so programs requiring a TTY are not supported.
+
+In the interactive CLI, `/tasks` lists tasks, `/tasks output ID` shows the last 128 KiB, `/tasks input ID text` writes a line, `/tasks close ID` closes stdin, and `/tasks stop ID` stops it. Include a newline in agent input when a command waits for a line. Tasks end on timeout, session switch, new session or normal exit. Aster reports cleanup failures. Detached descendants can survive and require manual inspection.
+
 ### File review
 
 `apply_patch` accepts `{"files":[{"path":"src/a.rs","patch":"@@ -1 +1 @@\n-old\n+new\n"}]}`. Provide one unified diff per existing UTF-8 file (up to 32 files), with exact old lines and context for insertions. The batch shares a preview and approval. All baselines are checked before writing. A write failure triggers reverse rollback and reports any incomplete recovery. This is not crash-atomic. Use `/undo` to revert the turn.

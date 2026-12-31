@@ -76,10 +76,12 @@ impl CodingAgentRunner {
         if let Some(access) = &self.file_access {
             agent.set_file_access(access.clone());
         }
-        agent
-            .turn(&prompt)
-            .await
-            .map_err(|error| BackendError::Request(format!("{error:#}")))?;
+        let result = agent.turn(&prompt).await;
+        let report = agent.tasks().shutdown().await;
+        if report != "暂无任务" {
+            eprintln!("{report}");
+        }
+        result.map_err(|error| BackendError::Request(format!("{error:#}")))?;
         let content = match agent.session.messages.last() {
             Some(domain::Message::Assistant { content }) => domain::AssistantMessage {
                 content: content.clone(),
