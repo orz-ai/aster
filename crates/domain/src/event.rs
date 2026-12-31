@@ -27,6 +27,8 @@ pub enum HarnessEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
     TextDelta(String),
+    ContextCompacting(bool),
+    PlanUpdated(crate::Plan),
     ContextUsage {
         #[serde(default)]
         billing: crate::Billing,

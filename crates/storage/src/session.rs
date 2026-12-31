@@ -46,6 +46,8 @@ pub struct UsageSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
+    pub plan: Option<domain::Plan>,
+    #[serde(default)]
     pub billing: domain::Billing,
     #[serde(default)]
     pub windows: std::collections::BTreeMap<String, usize>,
@@ -69,6 +71,7 @@ impl Session {
         Self {
             id: Uuid::new_v4(),
             cwd,
+            plan: None,
             messages: Vec::new(),
             stops: Vec::new(),
             billing: Default::default(),
@@ -96,6 +99,7 @@ impl Session {
                 id: serde_json::from_value(value["id"].clone())?,
                 cwd: serde_json::from_value(value["cwd"].clone())?,
                 messages,
+                plan: None,
                 stops: serde_json::from_value(
                     value.get("stops").cloned().unwrap_or_else(|| json!([])),
                 )?,
@@ -123,6 +127,7 @@ impl Session {
             id: serde_json::from_value(header["id"].clone())?,
             cwd: serde_json::from_value(header["cwd"].clone())?,
             messages: Vec::new(),
+            plan: None,
             stops: Vec::new(),
             billing: Default::default(),
             windows: Default::default(),
@@ -135,6 +140,13 @@ impl Session {
         for line in lines {
             let record: Value = serde_json::from_slice(line)
                 .with_context(|| format!("parse session {}", path.display()))?;
+            if record["type"] == "plan" {
+                if let Ok(plan) = serde_json::from_value::<domain::Plan>(record["plan"].clone()) {
+                    if plan.validate().is_ok() {
+                        session.plan = Some(plan);
+                    }
+                }
+            }
             if record["type"] == "billing" {
                 session.billing = serde_json::from_value(record["billing"].clone())?;
             }
@@ -266,6 +278,9 @@ impl Session {
             &mut file,
             &json!({"type":"session", "version":2, "id":self.id, "cwd":self.cwd}),
         )?;
+        if let Some(plan) = &self.plan {
+            write_record(&mut file, &json!({"type":"plan","plan":plan}))?;
+        }
         for (key, tokens) in &self.windows {
             write_record(
                 &mut file,
@@ -326,6 +341,10 @@ impl Session {
         write_record(&mut file, &json!({"type":"billing","billing":billing}))
     }
 
+    pub fn append_plan(path: &Path, plan: &domain::Plan) -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        write_record(&mut file, &json!({"type":"plan","plan":plan}))
+    }
     pub fn append_undo(path: &Path, start: usize) -> Result<()> {
         let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
         write_record(&mut file, &json!({"type":"undo","start":start}))

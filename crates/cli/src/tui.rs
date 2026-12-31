@@ -29,6 +29,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub enum UiEvent {
+    PlanUpdated(domain::Plan),
+    ContextCompacting(bool),
     InstructionSources(Vec<String>),
     Delta(String),
     ContextUsage(domain::Billing, usize, Option<usize>, bool, bool),
@@ -208,6 +210,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/status", "查看模型和上下文详情"),
     ("/new", "新建会话"),
     ("/copy", "复制或选择上一条回复"),
+    ("/plan", "查看任务计划"),
     ("/tasks", "查看和管理后台任务"),
     ("/activity", "查看本轮操作，追加 all 查看全部"),
     ("/undo", "撤销最近一轮文件修改，不含 Shell"),
@@ -283,8 +286,10 @@ struct App {
     messages: Vec<Message>, // 对话历史，消息列表
     input: String,          // 用户正在输入的那行文本
     cursor: usize,          // 输入框里的光标位置（字节/字符下标）
-    busy: bool,             // 是否正在处理请求（用于显示 spinner、禁用输入等）
-    scroll: ScrollState,    // 消息区的滚动位置
+    plan: Option<domain::Plan>,
+    compacting: bool,
+    busy: bool,          // 是否正在处理请求（用于显示 spinner、禁用输入等）
+    scroll: ScrollState, // 消息区的滚动位置
     instruction_sources: Vec<String>,
     status_scroll: Option<usize>,
     help: bool, // 是否显示帮助面板/快捷键提示
@@ -410,12 +415,15 @@ impl App {
 
     fn new(agent: &Agent) -> Self {
         let messages = session_messages(agent.session());
+        let plan = agent.session().plan.clone();
         Self {
             model: agent.model().to_owned(),
             cwd: agent.cwd().display().to_string(),
             messages,
             input: String::new(),
             cursor: 0,
+            plan,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -767,6 +775,15 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.slash_selected = 0;
+        if prompt == "/plan" {
+            let text = self
+                .plan
+                .as_ref()
+                .map(format_plan)
+                .unwrap_or_else(|| "当前会话没有计划".into());
+            self.status(text);
+            return Ok(false);
+        }
         if prompt == "/copy" {
             if let Some(message) = self
                 .messages
@@ -804,6 +821,7 @@ impl App {
             self.busy = true;
         } else if prompt == "/new" || prompt == "/clear" {
             sender.send(Command::New)?;
+            self.plan = None;
             self.work = Default::default();
             self.messages.clear();
             self.context_usage = None;
@@ -880,6 +898,11 @@ impl App {
 
     fn receive(&mut self, event: UiEvent) {
         match event {
+            UiEvent::PlanUpdated(plan) => {
+                self.status(format_plan(&plan));
+                self.plan = Some(plan);
+            }
+            UiEvent::ContextCompacting(active) => self.compacting = active,
             UiEvent::LocalResult(result) => {
                 self.busy = false;
                 match result {
@@ -891,6 +914,7 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok((path, session)) => {
+                        self.plan = session.plan.clone();
                         self.session_id = session.id.to_string();
                         self.cwd = session.cwd.display().to_string();
                         self.session_path = Some(path);
@@ -1037,6 +1061,7 @@ impl App {
                 }
             }
             UiEvent::Finished(result) => {
+                self.compacting = false;
                 self.work.finish(&result);
                 self.busy = false;
                 self.cancel_turn = None;
@@ -1961,6 +1986,26 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 // Footer details are available through /status; this row adapts to terminal width.
+fn format_plan(plan: &domain::Plan) -> String {
+    let mut lines = vec!["任务计划（模型更新，完成情况需结合执行记录核实）".to_owned()];
+    for (i, step) in plan.steps.iter().enumerate() {
+        let status = match step.status {
+            domain::StepStatus::Pending => "待处理",
+            domain::StepStatus::InProgress => "进行中",
+            domain::StepStatus::Completed => "已完成",
+            domain::StepStatus::Blocked => "受阻",
+            domain::StepStatus::Cancelled => "已取消",
+        };
+        let reason = step
+            .reason
+            .as_ref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        lines.push(format!("{}. [{status}] {}{reason}", i + 1, step.text));
+    }
+    lines.join("\n")
+}
+
 fn format_totals(label: &str, t: domain::Totals) -> String {
     if t.requests == 0 {
         return format!("{label} · 暂无记录");
@@ -2238,7 +2283,14 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             ""
         };
         lines.push(Line::styled(
-            format!("  {star} 正在处理…{hint}"),
+            format!(
+                "  {star} {}{hint}",
+                if app.compacting {
+                    "正在压缩上下文…"
+                } else {
+                    "正在处理…"
+                }
+            ),
             Style::default().fg(accent),
         ));
     }
@@ -2549,7 +2601,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if app.help {
         let area = centered(60, 17, area);
         clear_popup(frame, area);
-        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
+        frame.render_widget(Paragraph::new("/sessions, /resume  浏览并切换会话\n/session            当前会话信息\n/providers          管理服务商、登录和刷新模型\n/models             切换模型\n/settings           当前配置\n/status             模型与上下文详情\n/tasks              管理后台任务\n/plan               查看任务计划\n/copy               选择并复制上一条回复\n/new, /clear        新建会话\n/help               显示帮助\n/exit, /quit        退出\n\nCtrl+O 执行详情 · ↑↓ 选择 · Enter 展开/收起\nEnter 发送 · Ctrl+J 换行\n等待回复时 Esc 停止 · Ctrl+C 退出")
             .block(Block::default().title(" 帮助 ").borders(Borders::ALL).border_style(Style::default().fg(accent))).style(Style::default().bg(popup_bg).fg(popup_fg)), area);
     }
     if let Some(picker) = &app.provider_picker {
@@ -3036,6 +3088,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3245,6 +3299,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3452,6 +3508,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3557,6 +3615,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3600,6 +3660,8 @@ mod tests {
             messages: vec![],
             input: "你好".into(),
             cursor: "你好".len(),
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3880,6 +3942,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -3957,6 +4021,8 @@ mod tests {
             messages: vec![],
             input: "inspect".into(),
             cursor: 7,
+            plan: None,
+            compacting: false,
             busy: false,
             scroll: Default::default(),
             copy_selection: None,
@@ -4102,6 +4168,8 @@ mod tests {
             messages: vec![],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
             copy_selection: None,
             work: Default::default(),
@@ -4150,6 +4218,8 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
             copy_selection: None,
             work: Default::default(),
@@ -4194,6 +4264,8 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: false,
             copy_selection: None,
             work: Default::default(),
@@ -4253,6 +4325,8 @@ mod tests {
             }],
             input: String::new(),
             cursor: 0,
+            plan: None,
+            compacting: false,
             busy: true,
             copy_selection: None,
             work: Default::default(),

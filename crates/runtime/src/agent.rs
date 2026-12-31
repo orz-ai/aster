@@ -18,6 +18,13 @@ use crate::{file_access::Instruction, FileAccess};
 
 pub use domain::AgentEventHandler;
 
+struct CompactionGuard(domain::AgentEventHandler);
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        (self.0)(AgentEvent::ContextCompacting(false));
+    }
+}
+
 /// A compaction threshold for unknown models, not a claim about their context limit.
 const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 
@@ -389,6 +396,27 @@ impl CodingAgent {
             )?;
         }
         self.session.stops.push(stop);
+        if let Some(mut plan) = self.session.plan.clone() {
+            let mut changed = false;
+            for step in &mut plan.steps {
+                if step.status == domain::StepStatus::InProgress {
+                    step.status = domain::StepStatus::Blocked;
+                    step.reason = Some("本轮已中断或失败，恢复前请检查实际状态".into());
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Some(path) = self
+                    .session_path
+                    .as_deref()
+                    .filter(|_| self.session_dir.is_some())
+                {
+                    Session::append_plan(path, &plan)?;
+                }
+                self.session.plan = Some(plan.clone());
+                (self.on_event)(AgentEvent::PlanUpdated(plan));
+            }
+        }
         Ok(())
     }
 
@@ -498,9 +526,14 @@ impl CodingAgent {
     }
 
     fn projection(&self) -> Vec<Message> {
-        let mut messages = vec![Message::System {
-            text: system_prompt(&self.session.cwd, &self.active_instructions()),
-        }];
+        let mut system = system_prompt(&self.session.cwd, &self.active_instructions());
+        if let Some(plan) = &self.session.plan {
+            system.push_str(&format!(
+                "\nCurrent task plan (reported status, verify before claiming completion): {}",
+                serde_json::to_string(plan).unwrap_or_default()
+            ));
+        }
+        let mut messages = vec![Message::System { text: system }];
         let mut start = 0;
         if let Some((cut, text)) = &self.context_summary {
             if let Some(first) = self.session.messages.first() {
@@ -649,6 +682,8 @@ impl CodingAgent {
                 .as_deref()
                 .is_some_and(|text| !summary_fits(text, budget));
             if cut > start || (oversized && start <= latest) {
+                (self.on_event)(AgentEvent::ContextCompacting(true));
+                let _compaction_guard = CompactionGuard(self.on_event.clone());
                 let mut history = String::new();
                 // Reprocess an oversized saved summary as input instead of
                 // attaching it to every request, which can starve the fragment.
@@ -905,7 +940,7 @@ impl CodingAgent {
                                 tools::check_file_access(access, &self.session.cwd, name, &args)
                                     .and_then(|_| access.plan(&self.session.cwd, name, &args))
                                     .and_then(|plan|{
-                                        if plan.is_some() && sent_system!=system_prompt(&self.session.cwd,&self.active_instructions()) {
+                                        if plan.is_some() && !sent_system.starts_with(&system_prompt(&self.session.cwd,&self.active_instructions())) {
                                             bail!("New or changed scoped AGENTS.md instructions. Review them in the next request before retrying. No changes made.")
                                         }
                                         Ok(plan)
@@ -980,6 +1015,25 @@ impl CodingAgent {
                                             self.history.record(plan);
                                         }
                                         result
+                                    }
+                                } else if name == "update_plan" {
+                                    match serde_json::from_value::<domain::Plan>(args.clone()) {
+                                        Err(error) => Err(anyhow::anyhow!("invalid plan: {error}")),
+                                        Ok(plan) => match plan.validate() {
+                                            Err(error) => Err(anyhow::anyhow!(error)),
+                                            Ok(()) => {
+                                                if let Some(path) = self
+                                                    .session_path
+                                                    .as_deref()
+                                                    .filter(|_| self.session_dir.is_some())
+                                                {
+                                                    Session::append_plan(path, &plan)?;
+                                                }
+                                                self.session.plan = Some(plan.clone());
+                                                (self.on_event)(AgentEvent::PlanUpdated(plan));
+                                                Ok("Plan updated".into())
+                                            }
+                                        },
                                     }
                                 } else if name == "bash"
                                     && args["background"].as_bool() == Some(true)
@@ -1329,6 +1383,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("nested/test"))?, "ok");
         agent.clear();
         assert_eq!(agent.instruction_sources().len(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_plan_persists_and_interrupted_work_is_blocked() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("aster-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let args = serde_json::json!({"steps":[{"text":"检查中文","status":"in_progress"},{"text":"测试","status":"pending"}]});
+        let provider = Arc::new(ApprovalTestProvider {
+            calls: Mutex::new(vec![approval_call(0, "update_plan", args)].into()),
+        });
+        let mut agent = CodingAgent::new(
+            provider,
+            Session::new(dir.clone()),
+            Some(dir.clone()),
+            None,
+            vec!["update_plan".into()],
+        );
+        agent.turn("执行").await?;
+        let path = agent.session_path().unwrap().to_owned();
+        assert_eq!(
+            Session::load(&path)?.plan.unwrap().steps[0].status,
+            domain::StepStatus::InProgress
+        );
+        agent.record_stop(StopKind::ModelStopped, "interrupted")?;
+        let saved = Session::load(&path)?.plan.unwrap();
+        assert_eq!(saved.steps[0].status, domain::StepStatus::Blocked);
+        assert!(saved.steps[0].reason.is_some());
+        assert!(
+            matches!(&agent.projection()[0],Message::System{text} if text.contains("检查中文"))
+        );
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -2193,6 +2279,22 @@ mod tests {
         assert!(format!("{error:#}").contains("summarization failed"));
         assert_eq!(agent.session.messages, original);
         assert!(agent.context_summary.is_none());
+    }
+
+    #[test]
+    fn compaction_guard_always_clears_status() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let handler: domain::AgentEventHandler = Arc::new(move |e| {
+            if let AgentEvent::ContextCompacting(value) = e {
+                sink.lock().unwrap().push(value)
+            }
+        });
+        handler(AgentEvent::ContextCompacting(true));
+        {
+            let _guard = CompactionGuard(handler.clone());
+        }
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
     }
 
     #[tokio::test]

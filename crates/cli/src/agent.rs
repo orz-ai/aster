@@ -258,6 +258,24 @@ pub(crate) fn provider_for(
 
 fn terminal_events(json_mode: bool, ui: Option<Sender<UiEvent>>) -> AgentEventHandler {
     Arc::new(move |event| match event {
+        AgentEvent::PlanUpdated(plan) => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::PlanUpdated(plan));
+            } else if json_mode {
+                println!("{}", json!({"type":"plan_updated","plan":plan}));
+            } else {
+                eprintln!("计划已更新：{} 项", plan.steps.len());
+            }
+        }
+        AgentEvent::ContextCompacting(active) => {
+            if let Some(ui) = &ui {
+                let _ = ui.send(UiEvent::ContextCompacting(active));
+            } else if json_mode {
+                println!("{}", json!({"type":"context_compacting","active":active}));
+            } else if active {
+                eprintln!("正在压缩上下文…");
+            }
+        }
         AgentEvent::ContextUsage {
             billing,
             estimated_tokens,

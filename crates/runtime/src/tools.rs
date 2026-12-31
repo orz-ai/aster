@@ -15,6 +15,7 @@ pub(crate) fn shell_description() -> &'static str {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
+        definition("update_plan","Create or replace the current task plan. Update statuses as work actually progresses; mark blocked with a reason. Do not mark work complete before verification.",json!({"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","blocked","cancelled"]},"reason":{"type":"string"}},"required":["text","status"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false})),
         definition("task_list","List managed tasks in this session.",json!({"type":"object","properties":{},"additionalProperties":false})),
         definition("task_output","Read managed task output and status.",json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false})),
         definition("task_input","Write exact text to managed task stdin, or close stdin when text omitted. Requires approval.",json!({"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"}},"required":["id"],"additionalProperties":false})),

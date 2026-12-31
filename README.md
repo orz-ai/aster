@@ -218,6 +218,10 @@ The workspace is organized into six crates:
 
 Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in-memory session. An in-memory session does not isolate filesystem effects. Evaluation compares output with a case's `expected` value when provided; otherwise successful execution passes. Evaluation retries, batch scheduling, and SQLite are not yet implemented.
 
+### Task plans
+
+The agent can create and update a plan with `update_plan`. Each step is pending, in progress, completed, blocked or cancelled. Blocked steps include a reason, and only one step can be in progress. Use `/plan` to view the latest plan. Plans are saved in the session and included in the context after compaction. A stopped or failed turn marks in-progress work blocked, so inspect actual changes before resuming.
+
 ### Copy a reply
 
 Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
