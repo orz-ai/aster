@@ -226,7 +226,7 @@ The agent can create and update a plan with `update_plan`. Each step is pending,
 
 ### Copy a reply
 
-Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
+Drag directly over the conversation to select text, then press Ctrl+C or Enter to copy, or Esc to clear. Scroll while dragging to extend the selection across the viewport. Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.
 
 ### Tool output
 

@@ -7,12 +7,14 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Row, Table, Widget},
 };
 
+#[derive(Clone)]
 pub enum Section {
     Text(Vec<Line<'static>>),
     Code(Vec<Line<'static>>),
     Grid(Grid),
 }
 
+#[derive(Clone)]
 pub struct Grid {
     pub prefix: Line<'static>,
     pub widths: Vec<u16>,
@@ -99,9 +101,9 @@ impl Transcript {
     pub fn len(&self) -> usize {
         self.0.iter().map(Section::height).sum()
     }
-    pub fn draw(self, area: Rect, mut start: usize, buf: &mut Buffer) {
+    pub fn draw(&self, area: Rect, mut start: usize, buf: &mut Buffer) {
         let mut y = area.y;
-        for section in self.0 {
+        for section in &self.0 {
             if y >= area.bottom() {
                 break;
             }
@@ -113,11 +115,12 @@ impl Transcript {
             let count = (height - start).min(usize::from(area.bottom() - y));
             let rect = Rect::new(area.x, y, area.width, count as u16);
             match section {
-                Section::Grid(table) => table.draw(rect, start, buf),
+                Section::Grid(table) => table.clone().draw(rect, start, buf),
                 Section::Text(lines) | Section::Code(lines) => {
                     Paragraph::new(
                         lines
-                            .into_iter()
+                            .iter()
+                            .cloned()
                             .skip(start)
                             .take(count)
                             .collect::<Vec<_>>(),

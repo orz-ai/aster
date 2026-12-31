@@ -1,3 +1,4 @@
+mod selection;
 mod work;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
@@ -1833,6 +1834,26 @@ pub fn interactive(
                     }
                     continue;
                 }
+                if !app.modal_open() && app.work.selection.active() {
+                    if key.code == KeyCode::Esc {
+                        app.work.selection.clear();
+                        continue;
+                    }
+                    if (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+                        || key.code == KeyCode::Enter
+                    {
+                        let text = app.work.selection.text().to_owned();
+                        match crate::clipboard::copy(&text) {
+                            Ok(()) => {
+                                app.work.selection.clear();
+                                app.success("已复制所选内容".into());
+                            }
+                            Err(error) => app.error(format!("复制失败: {error:#}")),
+                        }
+                        continue;
+                    }
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
                 {
@@ -2435,12 +2456,20 @@ fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
     if app.modal_open() {
         return;
     }
-    if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) {
-        if mouse.modifiers.is_empty() && app.slash_matches().is_empty() {
-            app.work.click(mouse.column, mouse.row);
+    use crossterm::event::MouseButton::Left;
+    match mouse.kind {
+        MouseEventKind::Down(Left)
+            if mouse.modifiers.is_empty() && app.slash_matches().is_empty() =>
+        {
+            app.work.selection.down(mouse.column, mouse.row);
         }
-    } else {
-        handle_mouse(app, mouse.kind);
+        MouseEventKind::Drag(Left) => app.work.selection.drag(mouse.column, mouse.row),
+        MouseEventKind::Up(Left) => {
+            if app.work.selection.up(mouse.column, mouse.row) == Some(false) {
+                app.work.click(mouse.column, mouse.row);
+            }
+        }
+        _ => handle_mouse(app, mouse.kind),
     }
 }
 
@@ -2582,6 +2611,12 @@ fn clip_columns(text: &str, width: usize) -> String {
 fn footer_line(app: &App, width: usize, accent: Color, muted: Color) -> Line<'static> {
     if width == 0 {
         return Line::default();
+    }
+    if app.work.selection.active() {
+        return Line::styled(
+            clip_columns("Ctrl+C / Enter 复制 · Esc 取消", width),
+            Style::default().fg(accent),
+        );
     }
     if app.work.selected.is_some() {
         return Line::styled(
@@ -2857,6 +2892,9 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     } else {
         app.work.viewport(layout[1], start);
         lines.draw(layout[1], start, frame.buffer_mut());
+        app.work
+            .selection
+            .render(&lines, layout[1], start, frame.buffer_mut());
     }
     let editor = layout[2];
     let title = if app.busy {
@@ -4944,6 +4982,41 @@ mod tests {
         let first = screen(&mut app);
         assert!(first.contains("final answer") && !first.contains("点击或 Ctrl+O"));
         assert!(!first.contains("intermediate") && !first.contains("git status"));
+        let row = first
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(72)
+            .position(|line| line.iter().collect::<String>().contains("final answer"))
+            .unwrap();
+        let col = first
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(72)
+            .nth(row)
+            .unwrap()
+            .iter()
+            .collect::<String>()
+            .find("final answer")
+            .unwrap();
+        use crossterm::event::{MouseButton, MouseEvent};
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), col),
+            (MouseEventKind::Drag(MouseButton::Left), col + 4),
+            (MouseEventKind::Up(MouseButton::Left), col + 4),
+        ] {
+            dispatch_mouse(
+                &mut app,
+                MouseEvent {
+                    column: column as u16,
+                    row: row as u16,
+                    kind,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+            screen(&mut app);
+        }
+        assert_eq!(app.work.selection.text(), "final");
+        app.work.selection.clear();
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Enter);
         let expanded = screen(&mut app);
@@ -4963,7 +5036,6 @@ mod tests {
         assert!(screen(&mut app).contains("exit code: 2"));
         key(&mut app, KeyCode::Esc);
         assert_eq!(first, screen(&mut app));
-        use crossterm::event::{MouseButton, MouseEvent};
         let click = |app: &mut App, column, row| {
             for kind in [
                 MouseEventKind::Down(MouseButton::Left),

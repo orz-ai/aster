@@ -227,7 +227,7 @@ Agent 可以使用 `update_plan` 创建和更新计划。步骤状态包括待�
 
 ### 复制回复
 
-输入 `/copy` 打开上一条助手回复的 Markdown 原文。用 ↑↓ 按原文行移动，按住 Shift 配合 ↑↓ 或 PageUp/PageDown 扩展选区，可跨屏选择。Ctrl+A 全选，Enter 复制，Esc 关闭。鼠标滚轮可移动，终端支持时 Shift+滚轮可扩展选区。Linux 需要 `wl-copy`、`xclip` 或 `xsel`，macOS 使用 `pbcopy`，Windows 使用 PowerShell。剪贴板不可用时会显示失败原因。终端自带的鼠标选取快捷键仍可使用。
+在对话区直接拖动鼠标选择内容，松开后按 Ctrl+C 或 Enter 复制，Esc 取消；拖动时可用滚轮跨屏扩展选区。输入 `/copy` 可以打开上一条助手回复的 Markdown 原文。用 ↑↓ 按原文行移动，按住 Shift 配合 ↑↓ 或 PageUp/PageDown 扩展选区，可跨屏选择。Ctrl+A 全选，Enter 复制，Esc 关闭。鼠标滚轮可移动，终端支持时 Shift+滚轮可扩展选区。Linux 需要 `wl-copy`、`xclip` 或 `xsel`，macOS 使用 `pbcopy`，Windows 使用 PowerShell。剪贴板不可用时会显示失败原因。终端自带的鼠标选取快捷键仍可使用。
 
 ### 工具输出
 

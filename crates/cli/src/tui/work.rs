@@ -7,6 +7,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Work {
+    pub selection: super::selection::Selection,
     pub preview: String,
     pinned: bool,
     running: Option<(usize, Instant)>,
