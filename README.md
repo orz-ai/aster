@@ -64,7 +64,7 @@ Start Aster in an interactive terminal:
 cargo run --locked -p cli --
 ```
 
-Use `/providers` to add an OpenAI Chat Completions-compatible provider, then open `/models` to choose a provider and search its models. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, `Ctrl+R` refreshes the selected model's provider and `Shift+D` sets the default for new sessions. Press Enter on an existing provider to edit it. On Linux, macOS and Windows, choose **登录 ChatGPT** (Sign in with ChatGPT) in `/providers` to sign in using your default browser.
+Use `/providers` to add an OpenAI Chat Completions-compatible provider, then open `/models` to choose a provider and search its models. Model IDs can be left empty to attempt discovery after saving, or entered manually. In the picker, select a custom provider and press `Ctrl+N` to add a model ID; `Ctrl+R` refreshes that provider and `Shift+D` sets the default for new sessions. Press Enter on an existing provider to edit it. On Linux, macOS and Windows, choose **登录 ChatGPT** (Sign in with ChatGPT) in `/providers` to sign in using your default browser.
 
 Linux desktops use `xdg-open` or `gio open`. For SSH or headless Linux, forward the displayed port to the same local port using the SSH command shown in Aster. Replace the user and host, keep the tunnel running, and open the temporary link locally within three minutes. Do not share the link.
 
@@ -138,7 +138,7 @@ The footer adapts to terminal width. Counts are compact estimates; use `/status`
 | Command | Purpose |
 | --- | --- |
 | `/providers` | Manage providers. Enter edits or reauthorizes, Ctrl+R refreshes models, and Delete followed by Y confirms removal. |
-| `/models` | Choose a provider, then a model. Esc goes back, Ctrl+R refreshes that provider’s models and Shift+D sets the default. |
+| `/models` | Choose a provider, then a model. Esc goes back, Ctrl+N adds a custom model, Ctrl+R refreshes that provider’s models and Shift+D sets the default. |
 | `/settings` | Show the active and default models. |
 | `/status` | Show the full model name and context usage details. |
 | `/sessions` or `/resume` | Search and switch sessions. |

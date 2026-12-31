@@ -111,6 +111,7 @@ struct ModelPicker {
     selected: usize,
     query: String,
     feedback: Option<String>,
+    adding: Option<String>,
 }
 impl ModelPicker {
     fn providers<'a>(&self, config: &'a Config) -> Vec<&'a Provider> {
@@ -812,6 +813,43 @@ impl App {
         sender.send(Command::RefreshModels(Some(provider.id.clone())))?;
         picker.feedback = Some("正在刷新服务商…".into());
         self.busy = true;
+        Ok(())
+    }
+
+    fn add_custom_model(&mut self, provider_id: &str, raw: &str) -> Result<()> {
+        let model = raw.trim();
+        if model.is_empty() || model.chars().any(|c| c.is_control() || c == ',') {
+            anyhow::bail!("请输入有效的模型 ID（不能包含逗号或控制字符）");
+        }
+        let _guard = crate::chatgpt::lock("config")?;
+        let mut config = Config::load()?;
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| anyhow::anyhow!("服务商不存在"))?;
+        if provider.kind != providers::ProviderKind::Custom {
+            anyhow::bail!("只能为自定义服务商添加模型");
+        }
+        if provider.models.iter().any(|m| m == model) {
+            anyhow::bail!("模型已存在");
+        }
+        provider.models.push(model.to_owned());
+        config.save()?;
+        self.config = config;
+        if let Some(picker) = &mut self.model_picker {
+            if let Some(provider) = self.config.providers.iter().find(|p| p.id == provider_id) {
+                picker.items = model_items(provider);
+            }
+            picker.query.clear();
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|(_, s)| s.model == model)
+                .unwrap_or(0);
+            picker.adding = None;
+            picker.feedback = Some("模型已添加".into());
+        }
         Ok(())
     }
 
@@ -1765,7 +1803,8 @@ pub fn interactive(
                     continue;
                 }
                 if let Some(picker) = &mut app.model_picker {
-                    picker.query.push_str(&text.replace(['\r', '\n'], " "));
+                    let target = picker.adding.as_mut().unwrap_or(&mut picker.query);
+                    target.push_str(&text.replace(['\r', '\n'], " "));
                     picker.selected = 0;
                     continue;
                 }
@@ -2030,6 +2069,43 @@ pub fn interactive(
                     }
                     continue;
                 }
+                if let Some(picker) = app.model_picker.as_mut().filter(|p| p.adding.is_some()) {
+                    match key.code {
+                        KeyCode::Esc => {
+                            picker.adding = None;
+                            picker.feedback = None;
+                        }
+                        KeyCode::Backspace => {
+                            picker.adding.as_mut().unwrap().pop();
+                        }
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            picker.adding.as_mut().unwrap().clear()
+                        }
+                        KeyCode::Char(ch)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            picker.adding.as_mut().unwrap().push(ch)
+                        }
+                        KeyCode::Enter => {
+                            let provider = picker.provider_id.clone().unwrap_or_default();
+                            let model = picker.adding.clone().unwrap_or_default();
+                            match app.add_custom_model(&provider, &model) {
+                                Ok(()) => {
+                                    command_tx.send(Command::ReloadConfig)?;
+                                }
+                                Err(error) => {
+                                    if let Some(p) = &mut app.model_picker {
+                                        p.feedback = Some(format!("添加失败: {error:#}"));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 if app.model_picker.is_some()
                     && matches!(key.code, KeyCode::Char('r' | 'R'))
                     && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -2039,6 +2115,16 @@ pub fn interactive(
                 }
                 if let Some(picker) = &mut app.model_picker {
                     match key.code {
+                        KeyCode::Char('n' | 'N')
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !app.busy
+                                && picker
+                                    .current_provider(&app.config)
+                                    .is_some_and(|p| p.kind == providers::ProviderKind::Custom) =>
+                        {
+                            picker.adding = Some(String::new());
+                            picker.feedback = None;
+                        }
                         KeyCode::Esc if picker.provider_id.is_some() => picker.back(&app.config),
                         KeyCode::Esc => app.model_picker = None,
                         KeyCode::Enter if picker.provider_id.is_none() && !app.busy => {
@@ -3332,13 +3418,28 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             } else {
                 form.fields[i].clone()
             };
+            let prefix = format!("{} {}: ", if i == form.field { marker } else { " " }, label);
+            let available = (popup.width.saturating_sub(2) as usize).saturating_sub(prefix.width());
+            let value = if value.width() > available && available > 0 {
+                if i == form.field {
+                    let mut start = value.len();
+                    let mut used = 0;
+                    for (index, grapheme) in value.grapheme_indices(true).rev() {
+                        if used + grapheme.width() > available.saturating_sub(1) {
+                            break;
+                        }
+                        used += grapheme.width();
+                        start = index;
+                    }
+                    format!("…{}", &value[start..])
+                } else {
+                    format!("{}…", clip_columns(&value, available.saturating_sub(1)))
+                }
+            } else {
+                clip_columns(&value, available)
+            };
             lines.push(Line::styled(
-                format!(
-                    "{} {}: {}",
-                    if i == form.field { marker } else { " " },
-                    label,
-                    value
-                ),
+                format!("{prefix}{value}"),
                 if i == form.field {
                     Style::default().fg(accent)
                 } else {
@@ -3372,6 +3473,14 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     if let Some(picker) = &app.model_picker {
         let provider = picker.current_provider(&app.config);
         let (title, hint) = match provider {
+            Some(p) if picker.adding.is_some() => (
+                format!(" 添加模型 · {} ", p.name),
+                "输入模型 ID · Enter 保存 · Esc 取消",
+            ),
+            Some(p) if p.kind == providers::ProviderKind::Custom => (
+                format!(" 选择模型 · {} ", p.name),
+                "Enter 切换 · Ctrl+N 添加 · Ctrl+R 刷新 · Shift+D 默认 · Esc 返回",
+            ),
             Some(p) => (
                 format!(" 选择模型 · {} ", p.name),
                 "Enter 切换 · Ctrl+R 刷新 · Shift+D 默认 · Esc 返回",
@@ -3426,9 +3535,13 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         let dim = Style::default().fg(Color::Rgb(165, 178, 184));
         let mut lines = Vec::new();
         if inner.height >= 2 && width >= 7 {
-            let prefix = "搜索  ";
-            let mut query = picker.query.as_str();
-            let available = width - prefix.width() - 1;
+            let prefix = if picker.adding.is_some() {
+                "模型 ID  "
+            } else {
+                "搜索  "
+            };
+            let mut query = picker.adding.as_deref().unwrap_or(&picker.query);
+            let available = width.saturating_sub(prefix.width() + 1);
             if query.width() > available {
                 let mut used = 0;
                 let mut start = query.len();
@@ -3445,7 +3558,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
                 Span::styled(prefix, dim),
                 Span::raw(query),
             ]));
-            frame.set_cursor_position((inner.x + (prefix.width() + query.width()) as u16, inner.y));
+            frame.set_cursor_position((
+                inner.x + (prefix.width() + query.width()).min(width.saturating_sub(1)) as u16,
+                inner.y,
+            ));
         }
         if inner.height >= 4 {
             let divider = picker
@@ -3494,6 +3610,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         if show_hint {
             let hint = if hint.width() <= width {
                 hint
+            } else if picker.adding.is_some() {
+                "Enter 保存 · Esc 取消"
+            } else if provider.is_some_and(|p| p.kind == providers::ProviderKind::Custom) {
+                "Enter 切换 · Ctrl+N 添加 · Esc 返回"
             } else if provider.is_some() {
                 "Enter 切换 · Esc 返回"
             } else {
@@ -4251,6 +4371,22 @@ mod tests {
             .collect();
         assert!(!screen.contains("secret-api-key"));
         assert!(screen.contains("●●●"));
+
+        let form = app.provider_form.as_mut().unwrap();
+        form.field = 2;
+        form.fields[2] = format!("{},last-model", "中文模型,".repeat(40));
+        let original = form.fields[2].clone();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("last-model"));
+        assert!(screen.contains('…'));
+        assert_eq!(app.provider_form.as_ref().unwrap().fields[2], original);
     }
 
     #[test]

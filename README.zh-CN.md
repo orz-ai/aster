@@ -64,7 +64,7 @@ cargo build --locked -p cli --no-default-features
 cargo run --locked -p cli --
 ```
 
-使用 `/providers` 添加兼容 OpenAI Chat Completions 的供应商，再打开 `/models`，先选择服务商，再搜索和选择该服务商的模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，`Ctrl+R` 刷新选中模型所属服务商，`Shift+D` 将模型设为新会话的默认模型。选中已有供应商后按 Enter 编辑。在 Linux、macOS 和 Windows 上，也可以在 `/providers` 中选择 **登录 ChatGPT**，通过默认浏览器完成授权。
+使用 `/providers` 添加兼容 OpenAI Chat Completions 的供应商，再打开 `/models`，先选择服务商，再搜索和选择该服务商的模型。添加供应商时模型 ID 可留空，保存后会尝试自动获取；也可以手动填写。在模型选择界面，选择自定义服务商后按 `Ctrl+N` 添加模型 ID；`Ctrl+R` 刷新当前服务商，`Shift+D` 将模型设为新会话的默认模型。选中已有供应商后按 Enter 编辑。在 Linux、macOS 和 Windows 上，也可以在 `/providers` 中选择 **登录 ChatGPT**，通过默认浏览器完成授权。
 
 Linux 桌面使用 `xdg-open` 或 `gio open`。通过 SSH 或无桌面 Linux 登录时，在本机按提示执行端口转发命令，替换用户名和主机名，保持隧道开启，并在三分钟内用本机浏览器打开临时链接。请勿分享该链接。
 
@@ -140,7 +140,7 @@ cargo run --locked -p cli -- --read-dir . --read-dir /shared/docs --write-dir ./
 | 命令 | 用途 |
 | --- | --- |
 | `/providers` | 管理服务商。Enter 编辑或重新授权，Ctrl+R 刷新模型，Delete 后按 Y 确认删除。 |
-| `/models` | 先选服务商，再选模型。Esc 返回上一级，Ctrl+R 刷新当前服务商的模型，Shift+D 设置默认模型。 |
+| `/models` | 先选服务商，再选模型。Esc 返回上一级，Ctrl+N 添加自定义模型，Ctrl+R 刷新当前服务商的模型，Shift+D 设置默认模型。 |
 | `/settings` | 查看当前模型和默认模型。 |
 | `/status` | 查看完整模型名称和上下文用量详情。 |
 | `/sessions` 或 `/resume` | 搜索并切换会话。 |
