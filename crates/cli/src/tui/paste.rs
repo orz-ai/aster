@@ -9,7 +9,7 @@ use std::{
 const MAX_IMAGE: usize = 10 * 1024 * 1024;
 const MAX_PIXELS: usize = 16_000_000;
 const LARGE_PASTE: usize = 1000;
-const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Draft {

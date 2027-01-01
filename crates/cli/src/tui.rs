@@ -1767,7 +1767,7 @@ pub fn interactive(
     let mut dialog_visible = false;
     let mut pending_input = std::collections::VecDeque::new();
     loop {
-        while let Ok(event) = event_rx.try_recv() {
+        for event in event_rx.try_iter().take(128) {
             app.receive(event);
         }
         if let Some(view) = &mut app.task_terminal {
@@ -1824,13 +1824,14 @@ pub fn interactive(
         } else {
             event::read()?
         };
-        let input = if cfg!(windows)
-            && pending_input.is_empty()
-            && !app.modal_open()
-            && app.task_terminal.is_none()
-            && plain_paste_char(&first).is_some()
-        {
-            collect_unbracketed_paste(first, &mut pending_input)?
+        let input = if !app.modal_open() && paste_char(&first).is_some() {
+            collect_unbracketed_paste(first, &mut pending_input, |delay| {
+                if event::poll(delay)? {
+                    Ok(Some(event::read()?))
+                } else {
+                    Ok(None)
+                }
+            })?
         } else {
             first
         };
@@ -1917,7 +1918,14 @@ pub fn interactive(
                     }
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
+                    && matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && app.stop_turn()
+                {
+                    app.approval = None;
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c' | 'C') | KeyCode::Char('d'))
                 {
                     break;
                 }
@@ -2510,57 +2518,59 @@ fn plain_paste_char(event: &Event) -> Option<char> {
     None
 }
 
-// Some Windows terminals send an unmarked paste as fast character, Enter and Tab events.
-// Hold a short burst before dispatch, so embedded Enter never submits the draft.
-fn collect_unbracketed_paste(
-    first: Event,
-    pending: &mut std::collections::VecDeque<Event>,
-) -> Result<Event> {
-    let mut batch = vec![first];
-    let mut count = 1;
-    while batch.len() < 1_000_000 && event::poll(Duration::from_millis(8))? {
-        let next = event::read()?;
-        if plain_paste_char(&next).is_some() {
-            count += 1;
-            batch.push(next);
-            continue;
-        }
-        if count >= 3
-            && matches!(&next, Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
-        {
-            batch.push(next);
-            continue;
-        }
-        pending.push_back(next);
-        break;
+fn paste_char(event: &Event) -> Option<char> {
+    if matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release && k.code == KeyCode::Char('j') && k.modifiers == KeyModifiers::CONTROL)
+    {
+        return Some('\n');
     }
-    Ok(classify_paste_batch(batch, count, pending))
-}
-fn classify_paste_batch(
-    mut batch: Vec<Event>,
-    count: usize,
-    pending: &mut std::collections::VecDeque<Event>,
-) -> Event {
-    if count < 3 {
-        let first = batch.remove(0);
-        for event in batch.into_iter().rev() {
-            pending.push_front(event);
-        }
-        return first;
-    }
-    let mut text = String::new();
-    for event in batch {
-        if let Some(ch) = plain_paste_char(&event) {
-            text.push(ch);
-        } else if let Event::Key(key) = event {
+    if let Event::Key(key) = event {
+        if key.kind != KeyEventKind::Release && key.modifiers.is_empty() {
             match key.code {
-                KeyCode::Enter => text.push('\n'),
-                KeyCode::Tab => text.push('\t'),
+                KeyCode::Enter => return Some('\n'),
+                KeyCode::Tab => return Some('\t'),
                 _ => {}
             }
         }
     }
-    Event::Paste(text)
+    plain_paste_char(event)
+}
+
+// Classify before dispatching any key. A release or mouse move between
+// characters must not split the paste into executable lines.
+fn collect_unbracketed_paste(
+    first: Event,
+    pending: &mut std::collections::VecDeque<Event>,
+    mut read: impl FnMut(Duration) -> Result<Option<Event>>,
+) -> Result<Event> {
+    let mut text = String::from(paste_char(&first).unwrap());
+    let mut burst = false;
+    loop {
+        let wait = Duration::from_millis(if burst { 60 } else { 12 });
+        let Some(next) = read(wait)? else { break };
+        match &next {
+            Event::Key(k) if k.kind == KeyEventKind::Release => continue,
+            Event::Mouse(m) if m.kind == MouseEventKind::Moved => continue,
+            Event::Key(k)
+                if k.code == KeyCode::Esc
+                    || (k.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(k.code, KeyCode::Char('c' | 'C'))) =>
+            {
+                return Ok(next)
+            }
+            _ => {}
+        }
+        if let Some(ch) = paste_char(&next) {
+            burst = true;
+            // Drain oversized pastes as one rejected event, never replay the tail.
+            if text.len() <= paste::MAX_PASTE_BYTES {
+                text.push(ch);
+            }
+        } else {
+            pending.push_back(next);
+            break;
+        }
+    }
+    Ok(if burst { Event::Paste(text) } else { first })
 }
 
 fn is_newline_key(key: KeyEvent) -> bool {
@@ -3965,23 +3975,42 @@ mod tests {
     fn unmarked_paste_bursts_keep_newlines_and_do_not_submit() {
         let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let mut pending = std::collections::VecDeque::new();
-        let batch = vec![
-            key(KeyCode::Char('a')),
-            key(KeyCode::Char('b')),
-            key(KeyCode::Char('c')),
+        let mut events = [
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
             key(KeyCode::Enter),
-            key(KeyCode::Char('d')),
-        ];
+            key(KeyCode::Tab),
+            key(KeyCode::Char('中')),
+            key(KeyCode::Enter),
+        ]
+        .into_iter();
         assert_eq!(
-            classify_paste_batch(batch, 4, &mut pending),
-            Event::Paste("abc\nd".into())
+            collect_unbracketed_paste(key(KeyCode::Char('a')), &mut pending, |_| Ok(events.next()))
+                .unwrap(),
+            Event::Paste("a\n\t中\n".into())
         );
-        let short = vec![key(KeyCode::Char('a')), key(KeyCode::Char('b'))];
+        for stop in [
+            key(KeyCode::Esc),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        ] {
+            let mut events =
+                [key(KeyCode::Char('x')), key(KeyCode::Enter), stop.clone()].into_iter();
+            assert_eq!(
+                collect_unbracketed_paste(key(KeyCode::Char('a')), &mut pending, |_| Ok(
+                    events.next()
+                ))
+                .unwrap(),
+                stop
+            );
+            assert!(pending.is_empty());
+        }
         assert_eq!(
-            classify_paste_batch(short, 2, &mut pending),
-            key(KeyCode::Char('a'))
+            collect_unbracketed_paste(key(KeyCode::Enter), &mut pending, |_| Ok(None)).unwrap(),
+            key(KeyCode::Enter)
         );
-        assert_eq!(pending.pop_front(), Some(key(KeyCode::Char('b'))));
     }
 
     #[test]
