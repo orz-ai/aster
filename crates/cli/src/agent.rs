@@ -96,6 +96,17 @@ impl Agent {
         }
         self.inner.turn_cancellable(prompt, cancel).await
     }
+    pub async fn turn_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<domain::ImageAttachment>,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool> {
+        if let Some(error) = &self.selection_error {
+            anyhow::bail!("{error}");
+        }
+        self.inner.turn_with_images(prompt, images, cancel).await
+    }
     pub fn start_user_terminal(&mut self, command: &str) -> Result<String> {
         self.inner.start_user_terminal(command)
     }

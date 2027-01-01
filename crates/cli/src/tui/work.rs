@@ -8,6 +8,8 @@ use std::{
 #[derive(Default)]
 pub(super) struct Work {
     pub selection: super::selection::Selection,
+    pub draft: super::paste::Draft,
+    pub editor: Rect,
     pub preview: String,
     pinned: bool,
     running: Option<(usize, Instant)>,

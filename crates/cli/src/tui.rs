@@ -1,3 +1,4 @@
+mod paste;
 mod selection;
 mod work;
 use std::io::{self, Stdout};
@@ -79,6 +80,11 @@ enum Command {
     Activity(bool),
     Undo,
     Run(String, tokio::sync::watch::Receiver<bool>),
+    RunImages(
+        String,
+        Vec<domain::ImageAttachment>,
+        tokio::sync::watch::Receiver<bool>,
+    ),
     New,
     Switch(PathBuf),
     SelectModel(Selection),
@@ -529,7 +535,8 @@ impl App {
                         .messages
                         .iter()
                         .find_map(|m| match m {
-                            domain::Message::User { text } => Some(text.as_str()),
+                            domain::Message::User { text }
+                            | domain::Message::UserImages { text, .. } => Some(text.as_str()),
                             _ => None,
                         })
                         .unwrap_or("（空会话）")
@@ -996,7 +1003,7 @@ impl App {
         } else if prompt.starts_with('/') {
             self.warning(format!("未知命令: {prompt}。输入 /help 查看命令。"));
         } else {
-            let mut sent = prompt.clone();
+            let (mut sent, images) = self.work.draft.expand(&prompt);
             if !self.context_refs.is_empty() {
                 let Some(access) = &self.context_access else {
                     self.error("文件访问配置不可用".into());
@@ -1045,7 +1052,12 @@ impl App {
                 text: display,
             });
             let (cancel, receiver) = tokio::sync::watch::channel(false);
-            sender.send(Command::Run(sent, receiver))?;
+            if images.is_empty() {
+                sender.send(Command::Run(sent, receiver))?;
+            } else {
+                sender.send(Command::RunImages(sent, images, receiver))?;
+            }
+            self.work.draft.clear();
             self.context_refs.clear();
             self.cancel_turn = Some(cancel);
             self.busy = true;
@@ -1318,6 +1330,15 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
                 role: Role::User,
                 text: text.clone(),
             }),
+            domain::Message::UserImages { text, images } => messages.push(Message {
+                role: Role::User,
+                text: format!(
+                    "{}{}[{} 张图片]",
+                    text,
+                    if text.is_empty() { "" } else { "\n" },
+                    images.len()
+                ),
+            }),
             domain::Message::Assistant { content } => {
                 for block in content {
                     match block {
@@ -1389,7 +1410,11 @@ fn session_messages(session: &storage::session::Session) -> Vec<Message> {
         });
     } else if matches!(
         session.messages.last(),
-        Some(domain::Message::User { .. } | domain::Message::ToolResult { .. })
+        Some(
+            domain::Message::User { .. }
+                | domain::Message::UserImages { .. }
+                | domain::Message::ToolResult { .. }
+        )
     ) && !session
         .stops
         .iter()
@@ -1536,7 +1561,7 @@ pub fn interactive(
         while let Ok(command) = command_rx.recv() {
             let update_sources = matches!(
                 &command,
-                Command::New | Command::Switch(_) | Command::Run(..)
+                Command::New | Command::Switch(_) | Command::Run(..) | Command::RunImages(..)
             );
             match command {
                 Command::TerminalScreen(id, rows, cols) => {
@@ -1687,6 +1712,21 @@ pub fn interactive(
                         break;
                     }
                 }
+                Command::RunImages(prompt, images, mut cancel) => {
+                    let result = runtime
+                        .block_on(agent.turn_with_images(&prompt, images, &mut cancel))
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = event_tx.send(UiEvent::SessionInfo(
+                        agent.session().id.to_string(),
+                        agent.session_path().map(|p| p.to_owned()),
+                    ));
+                    if !matches!(result, Ok(true)) {
+                        agent.refresh_context();
+                    }
+                    if event_tx.send(UiEvent::Finished(result)).is_err() {
+                        break;
+                    }
+                }
             }
             if update_sources {
                 let _ = event_tx.send(UiEvent::InstructionSources(agent.instruction_sources()));
@@ -1725,6 +1765,7 @@ pub fn interactive(
         app.submit(&command_tx)?;
     }
     let mut dialog_visible = false;
+    let mut pending_input = std::collections::VecDeque::new();
     loop {
         while let Ok(event) = event_rx.try_recv() {
             app.receive(event);
@@ -1775,10 +1816,25 @@ pub fn interactive(
         screen
             .terminal
             .draw(|frame| draw_ui(frame, &mut app, profile))?;
-        if !event::poll(Duration::from_millis(50))? {
+        if pending_input.is_empty() && !event::poll(Duration::from_millis(50))? {
             continue;
         }
-        match event::read()? {
+        let first = if let Some(event) = pending_input.pop_front() {
+            event
+        } else {
+            event::read()?
+        };
+        let input = if cfg!(windows)
+            && pending_input.is_empty()
+            && !app.modal_open()
+            && app.task_terminal.is_none()
+            && plain_paste_char(&first).is_some()
+        {
+            collect_unbracketed_paste(first, &mut pending_input)?
+        } else {
+            first
+        };
+        match input {
             Event::Paste(text) if app.task_terminal.is_some() => {
                 let view = app.task_terminal.as_mut().unwrap();
                 if text.len() > 16372 {
@@ -1815,9 +1871,15 @@ pub fn interactive(
                     continue;
                 }
                 app.work.selected = None;
-                app.input
-                    .insert_str(app.cursor, &text.replace("\r\n", "\n"));
-                app.cursor += text.replace("\r\n", "\n").len();
+                if text.is_empty() {
+                    if let Err(error) = paste_clipboard(&mut app, true) {
+                        app.error(format!("粘贴失败: {error:#}"));
+                    }
+                    continue;
+                }
+                if let Err(error) = app.work.draft.paste(&mut app.input, &mut app.cursor, &text) {
+                    app.error(format!("粘贴失败: {error:#}"));
+                }
                 app.reset_slash_selection();
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -2276,6 +2338,7 @@ pub fn interactive(
                     }
                     KeyCode::Esc if !app.input.is_empty() => {
                         app.input.clear();
+                        app.work.draft.clear();
                         app.cursor = 0;
                         app.reset_slash_selection();
                     }
@@ -2283,6 +2346,15 @@ pub fn interactive(
                         app.input.insert(app.cursor, '\n');
                         app.cursor += 1;
                         app.reset_slash_selection();
+                    }
+                    KeyCode::Char('v')
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if let Err(error) = paste_clipboard(&mut app, false) {
+                            app.error(format!("粘贴失败: {error:#}"));
+                        }
                     }
                     KeyCode::Enter => {
                         app.complete_slash_selection();
@@ -2307,6 +2379,16 @@ pub fn interactive(
                         app.cursor += ch.len_utf8();
                         app.reset_slash_selection();
                     }
+                    KeyCode::Backspace
+                        if app
+                            .work
+                            .draft
+                            .delete_atom(&mut app.input, &mut app.cursor, true) => {}
+                    KeyCode::Delete
+                        if app
+                            .work
+                            .draft
+                            .delete_atom(&mut app.input, &mut app.cursor, false) => {}
                     KeyCode::Backspace if app.cursor > 0 => {
                         let prev = app.input[..app.cursor]
                             .char_indices()
@@ -2323,6 +2405,10 @@ pub fn interactive(
                         app.input.drain(app.cursor..end);
                         app.reset_slash_selection();
                     }
+                    KeyCode::Left
+                        if app.work.draft.move_atom(&app.input, &mut app.cursor, true) => {}
+                    KeyCode::Right
+                        if app.work.draft.move_atom(&app.input, &mut app.cursor, false) => {}
                     KeyCode::Left if app.cursor > 0 => {
                         app.cursor = app.input[..app.cursor]
                             .char_indices()
@@ -2409,12 +2495,96 @@ fn terminal_key(key: KeyEvent, application_cursor: bool) -> Option<String> {
     Some(value)
 }
 
+fn plain_paste_char(event: &Event) -> Option<char> {
+    if let Event::Key(key) = event {
+        if key.kind != KeyEventKind::Release
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            if let KeyCode::Char(ch) = key.code {
+                return Some(ch);
+            }
+        }
+    }
+    None
+}
+
+// Some Windows terminals send an unmarked paste as fast character, Enter and Tab events.
+// Hold a short burst before dispatch, so embedded Enter never submits the draft.
+fn collect_unbracketed_paste(
+    first: Event,
+    pending: &mut std::collections::VecDeque<Event>,
+) -> Result<Event> {
+    let mut batch = vec![first];
+    let mut count = 1;
+    while batch.len() < 1_000_000 && event::poll(Duration::from_millis(8))? {
+        let next = event::read()?;
+        if plain_paste_char(&next).is_some() {
+            count += 1;
+            batch.push(next);
+            continue;
+        }
+        if count >= 3
+            && matches!(&next, Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
+        {
+            batch.push(next);
+            continue;
+        }
+        pending.push_back(next);
+        break;
+    }
+    Ok(classify_paste_batch(batch, count, pending))
+}
+fn classify_paste_batch(
+    mut batch: Vec<Event>,
+    count: usize,
+    pending: &mut std::collections::VecDeque<Event>,
+) -> Event {
+    if count < 3 {
+        let first = batch.remove(0);
+        for event in batch.into_iter().rev() {
+            pending.push_front(event);
+        }
+        return first;
+    }
+    let mut text = String::new();
+    for event in batch {
+        if let Some(ch) = plain_paste_char(&event) {
+            text.push(ch);
+        } else if let Event::Key(key) = event {
+            match key.code {
+                KeyCode::Enter => text.push('\n'),
+                KeyCode::Tab => text.push('\t'),
+                _ => {}
+            }
+        }
+    }
+    Event::Paste(text)
+}
+
 fn is_newline_key(key: KeyEvent) -> bool {
     (key.code == KeyCode::Enter
         && key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
         || (key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL)
+}
+
+fn paste_clipboard(app: &mut App, image_only: bool) -> Result<()> {
+    let images = paste::clipboard_images()?;
+    if !images.is_empty() {
+        app.work
+            .draft
+            .images(&mut app.input, &mut app.cursor, images)?;
+    } else if !image_only {
+        let text = paste::clipboard_text()?;
+        app.work
+            .draft
+            .paste(&mut app.input, &mut app.cursor, &text)?;
+    }
+    app.reset_slash_selection();
+    Ok(())
 }
 
 fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
@@ -2454,6 +2624,18 @@ fn dispatch_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
         return;
     }
     if app.modal_open() {
+        return;
+    }
+    if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Right)
+        && mouse.modifiers.is_empty()
+        && !app.work.selection.active()
+        && app.work.editor.contains((mouse.column, mouse.row).into())
+    {
+        let result = paste_clipboard(app, false);
+        if let Err(error) = result {
+            app.error(format!("粘贴失败: {error:#}"));
+        }
+        app.reset_slash_selection();
         return;
     }
     use crossterm::event::MouseButton::Left;
@@ -2710,7 +2892,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     let input_width = if home { area.width.min(76) } else { area.width }
         .saturating_sub(6)
         .max(1) as usize;
-    let input_lines = wrapped(&app.input, input_width);
+    let input_lines = wrapped(&display_text(&app.input), input_width);
     let input_height = (input_lines.len() as u16 + 2)
         .clamp(3, 7)
         .min(area.height.saturating_sub(3));
@@ -2897,6 +3079,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
             .render(&lines, layout[1], start, frame.buffer_mut());
     }
     let editor = layout[2];
+    app.work.editor = editor;
     let title = if app.busy {
         " 消息 · 正在处理 ".to_owned()
     } else if !app.context_refs.is_empty() {
@@ -2932,7 +3115,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
     } else {
         &app.input
     };
-    let text = wrapped(prompt, inner.width.saturating_sub(2).max(1) as usize);
+    let text = wrapped(
+        &display_text(prompt),
+        inner.width.saturating_sub(2).max(1) as usize,
+    );
     let shown_start = text.len().saturating_sub(inner.height as usize);
     let rows: Vec<Line> = text
         .into_iter()
@@ -2970,7 +3156,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App, profile: TerminalProfile) {
         && inner.width > 2
     {
         let before = &app.input[..app.cursor];
-        let cursor_lines = wrapped(before, inner.width.saturating_sub(2).max(1) as usize);
+        let cursor_lines = wrapped(
+            &display_text(before),
+            inner.width.saturating_sub(2).max(1) as usize,
+        );
         let row = cursor_lines
             .len()
             .saturating_sub(1)
@@ -3771,6 +3960,29 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn unmarked_paste_bursts_keep_newlines_and_do_not_submit() {
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut pending = std::collections::VecDeque::new();
+        let batch = vec![
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Char('c')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('d')),
+        ];
+        assert_eq!(
+            classify_paste_batch(batch, 4, &mut pending),
+            Event::Paste("abc\nd".into())
+        );
+        let short = vec![key(KeyCode::Char('a')), key(KeyCode::Char('b'))];
+        assert_eq!(
+            classify_paste_batch(short, 2, &mut pending),
+            key(KeyCode::Char('a'))
+        );
+        assert_eq!(pending.pop_front(), Some(key(KeyCode::Char('b'))));
+    }
 
     #[test]
     fn blank_model_field_preserves_existing_models_until_discovery_succeeds() {

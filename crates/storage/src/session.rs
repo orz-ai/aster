@@ -188,12 +188,14 @@ impl Session {
             }
             if record["type"] == "typed_message" {
                 let message: Message = serde_json::from_value(record["message"].clone())?;
-                if matches!(message, Message::User { .. }) {
+                if matches!(message, Message::User { .. } | Message::UserImages { .. }) {
                     session.recover_draft(&mut draft);
                 }
                 draft.clear();
                 match &message {
-                    Message::User { .. } => session.billing.begin_turn(),
+                    Message::User { .. } | Message::UserImages { .. } => {
+                        session.billing.begin_turn()
+                    }
                     Message::Assistant { .. } => {
                         if let Some(billing) = record.get("billing").filter(|b| !b.is_null()) {
                             session.billing = serde_json::from_value(billing.clone())?;
@@ -556,6 +558,23 @@ pub fn latest(directory: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_message_roundtrips_in_session_log() {
+        let dir = std::env::temp_dir().join(format!("aster-image-session-{}", Uuid::new_v4()));
+        let path = dir.join("session.jsonl");
+        Session::new(dir.clone()).create_log(&path).unwrap();
+        let message = Message::UserImages {
+            text: "what is this?".into(),
+            images: vec![domain::ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "YWJj".into(),
+            }],
+        };
+        Session::append(&path, &message).unwrap();
+        assert_eq!(Session::load(&path).unwrap().messages, vec![message]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn malformed_context_cache_does_not_lose_session_history() {

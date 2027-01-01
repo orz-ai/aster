@@ -35,6 +35,12 @@ fn request_body(model: &str, request: ModelRequest) -> Value {
         match message {
             Message::System { text } => input.push(json!({"role":"developer","content":text})),
             Message::User { text } => input.push(json!({"role":"user","content":text})),
+            Message::UserImages { text, images } => {
+                let mut content = Vec::new();
+                if !text.is_empty() { content.push(json!({"type":"input_text","text":text})); }
+                content.extend(images.iter().map(|image| json!({"type":"input_image","image_url":format!("data:{};base64,{}",image.media_type,image.data_base64)})));
+                input.push(json!({"role":"user","content":content}));
+            }
             Message::Assistant { content } => {
                 for block in content {
                     match block {
@@ -195,6 +201,28 @@ impl ModelProvider for ResponsesProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_only_responses_request_uses_input_image() {
+        let body = request_body(
+            "m",
+            ModelRequest {
+                messages: vec![Message::UserImages {
+                    text: String::new(),
+                    images: vec![domain::ImageAttachment {
+                        media_type: "image/png".into(),
+                        data_base64: "YWJj".into(),
+                    }],
+                }],
+                tools: vec![],
+            },
+        );
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["content"][0]["image_url"],
+            "data:image/png;base64,YWJj"
+        );
+        assert_eq!(body["input"][0]["content"].as_array().unwrap().len(), 1);
+    }
     #[test]
     fn maps_conversation_and_completed_tool_calls() {
         let body = request_body(

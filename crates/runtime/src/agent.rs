@@ -285,6 +285,15 @@ impl CodingAgent {
         prompt: &str,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
+        self.turn_with_images(prompt, Vec::new(), cancel).await
+    }
+
+    pub async fn turn_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<domain::ImageAttachment>,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool> {
         self.prepare_log()?;
         if let (Some(n), Some(key)) = (
             self.context_window,
@@ -340,8 +349,15 @@ impl CodingAgent {
             )?;
         }
         self.history.begin(self.session.messages.len());
-        self.record_message(Message::User {
-            text: prompt.into(),
+        self.record_message(if images.is_empty() {
+            Message::User {
+                text: prompt.into(),
+            }
+        } else {
+            Message::UserImages {
+                text: prompt.into(),
+                images,
+            }
         })?;
         self.run_turn(cancel).await
     }
@@ -365,7 +381,7 @@ impl CodingAgent {
 
     fn record_message(&mut self, message: Message) -> Result<()> {
         match &message {
-            Message::User { .. } => self.session.billing.begin_turn(),
+            Message::User { .. } | Message::UserImages { .. } => self.session.billing.begin_turn(),
             Message::Assistant { .. } => self.session.billing.record(None),
             _ => {}
         }
@@ -478,7 +494,7 @@ impl CodingAgent {
         let mut targets = Vec::new();
         for message in self.session.messages.iter().rev() {
             match message {
-                Message::User { text } => {
+                Message::User { text } | Message::UserImages { text, .. } => {
                     for word in text.split_whitespace().filter_map(|s| s.strip_prefix('@')) {
                         targets.push((word.to_owned(), false));
                     }
@@ -616,7 +632,7 @@ impl CodingAgent {
                 let trailing = if trailing.is_empty() {
                     0
                 } else {
-                    serde_json::to_vec(trailing).map_or(0, |v| v.len().div_ceil(2))
+                    context_estimate(trailing, &[]).saturating_sub(256)
                 };
                 return (usage.input_tokens.unwrap_or_default() as usize)
                     .saturating_add(usage.output_tokens.unwrap_or_default() as usize)
@@ -671,7 +687,9 @@ impl CodingAgent {
                 .messages
                 .iter()
                 .enumerate()
-                .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
+                .filter_map(|(i, m)| {
+                    matches!(m, Message::User { .. } | Message::UserImages { .. }).then_some(i)
+                })
                 .collect();
             let latest = boundaries.last().copied().unwrap_or(0);
             let recent = boundaries
@@ -704,13 +722,29 @@ impl CodingAgent {
                     history.push_str(&summary.take().unwrap());
                     history.push_str("\n\n");
                 }
+                let mut summary_images = Vec::new();
                 if cut > start {
-                    history.push_str(&serde_json::to_string(&self.session.messages[start..cut])?);
+                    let mut history_messages = self.session.messages[start..cut].to_vec();
+                    for message in &mut history_messages {
+                        if let Message::UserImages { text, images } = message {
+                            summary_images.extend(images.iter().cloned());
+                            *message = Message::User { text: format!("{text}\n[{} image attachments supplied with the summary request]", images.len()) };
+                        }
+                    }
+                    history.push_str(&serde_json::to_string(&history_messages)?);
                 }
                 let mut offset = 0;
                 while offset < history.len() {
                     let end = summary_chunk_end(&history, offset, summary.as_deref(), budget)?;
-                    let prompt = summary_prompt(summary.as_deref(), &history[offset..end]);
+                    let mut prompt = summary_prompt(summary.as_deref(), &history[offset..end]);
+                    if offset == 0 && !summary_images.is_empty() {
+                        if let Some(Message::User { text }) = prompt.pop() {
+                            prompt.push(Message::UserImages {
+                                text,
+                                images: summary_images.clone(),
+                            });
+                        }
+                    }
                     let response = tokio::select! {
                         biased;
                         _ = wait_for_cancel(cancel) => return Ok(None),
@@ -1239,8 +1273,14 @@ fn restored_summary(session: &Session, provider: &dyn ModelProvider) -> Option<(
         || format!("{:x}", Sha256::digest(record.text.as_bytes())) != record.summary_hash
         || context_identity(provider, session.model_selection.as_ref()).as_deref()
             != Some(record.identity_hash.as_str())
-        || !matches!(session.messages.first(), Some(Message::User { .. }))
-        || !matches!(session.messages.get(record.cut), Some(Message::User { .. }))
+        || !matches!(
+            session.messages.first(),
+            Some(Message::User { .. } | Message::UserImages { .. })
+        )
+        || !matches!(
+            session.messages.get(record.cut),
+            Some(Message::User { .. } | Message::UserImages { .. })
+        )
         || summary_source_hash(&session.messages[..record.cut])
             .ok()?
             .ne(&record.source_hash)
@@ -1313,8 +1353,39 @@ fn summary_chunk_end(
 
 fn context_estimate(messages: &[Message], tools: &[domain::ToolDefinition]) -> usize {
     // Approximation only: count UTF-8 bytes conservatively and include tool schemas.
-    let bytes = serde_json::to_vec(&(messages, tools)).map_or(0, |v| v.len());
-    bytes.div_ceil(2).saturating_add(256)
+    let mut stripped = messages.to_vec();
+    let mut images = 0usize;
+    for message in &mut stripped {
+        if let Message::UserImages {
+            images: attachments,
+            ..
+        } = message
+        {
+            images += attachments.len();
+            for image in attachments {
+                image.data_base64.clear();
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&(stripped, tools)).map_or(0, |v| v.len());
+    bytes
+        .div_ceil(2)
+        .saturating_add(256)
+        .saturating_add(images.saturating_mul(1600))
+}
+
+#[cfg(test)]
+#[test]
+fn image_data_is_not_counted_as_text_tokens() {
+    let messages = vec![Message::UserImages {
+        text: "describe".into(),
+        images: vec![domain::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "A".repeat(1_000_000),
+        }],
+    }];
+    let estimate = context_estimate(&messages, &[]);
+    assert!((1600..3000).contains(&estimate));
 }
 
 async fn wait_for_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1366,7 +1437,10 @@ mod tests {
             request: ModelRequest,
             _: OutputHandler,
         ) -> Result<ModelResponse, BackendError> {
-            let content = if matches!(request.messages.last(), Some(Message::User { .. })) {
+            let content = if matches!(
+                request.messages.last(),
+                Some(Message::User { .. } | Message::UserImages { .. })
+            ) {
                 vec![ContentBlock::ToolCall {
                     call: self.calls.lock().unwrap().pop_front().unwrap(),
                 }]
@@ -2063,6 +2137,30 @@ mod tests {
             matches!(&calls[2].messages[2], Message::User { text } if text.contains("summary of older work"))
         );
         assert_eq!(&agent.session.messages[..old.len()], old);
+    }
+
+    #[tokio::test]
+    async fn compaction_passes_image_content_to_summary_model() {
+        let provider = Arc::new(OverflowProvider {
+            calls: Mutex::new(vec![]),
+            partial: false,
+            always_overflow: false,
+        });
+        let mut session = overflow_session();
+        session.messages[2] = Message::UserImages {
+            text: "look at this".into(),
+            images: vec![domain::ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "YWJj".into(),
+            }],
+        };
+        let mut agent = CodingAgent::new(provider.clone(), session, None, None, vec![]);
+        agent.turn("current").await.unwrap();
+        let calls = provider.calls.lock().unwrap();
+        let summary = calls.iter().find(|r| matches!(r.messages.first(), Some(Message::System { text }) if text.starts_with("Summarize the supplied"))).unwrap();
+        assert!(
+            matches!(summary.messages.last(), Some(Message::UserImages { images, .. }) if images[0].data_base64 == "YWJj")
+        );
     }
 
     #[tokio::test]

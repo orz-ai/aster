@@ -152,7 +152,9 @@ pub fn report(session: &Session, all: bool) -> String {
         .messages
         .iter()
         .enumerate()
-        .filter_map(|(i, m)| matches!(m, Message::User { .. }).then_some(i))
+        .filter_map(|(i, m)| {
+            matches!(m, Message::User { .. } | Message::UserImages { .. }).then_some(i)
+        })
         .collect::<Vec<_>>();
     if starts.first() != Some(&0) && !session.messages.is_empty() {
         starts.insert(0, 0);

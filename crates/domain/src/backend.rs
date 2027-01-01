@@ -46,10 +46,28 @@ pub struct ModelUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Message {
-    System { text: String },
-    User { text: String },
-    Assistant { content: Vec<ContentBlock> },
-    ToolResult { result: ToolResult },
+    System {
+        text: String,
+    },
+    User {
+        text: String,
+    },
+    UserImages {
+        text: String,
+        images: Vec<ImageAttachment>,
+    },
+    Assistant {
+        content: Vec<ContentBlock>,
+    },
+    ToolResult {
+        result: ToolResult,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

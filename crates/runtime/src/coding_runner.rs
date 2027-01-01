@@ -140,7 +140,10 @@ mod tests {
             request: ModelRequest,
             _: OutputHandler,
         ) -> Result<ModelResponse, BackendError> {
-            let is_first = matches!(request.messages.last(), Some(Message::User { .. }));
+            let is_first = matches!(
+                request.messages.last(),
+                Some(Message::User { .. } | Message::UserImages { .. })
+            );
             self.requests.lock().unwrap().push(request);
             let output = if is_first {
                 AssistantMessage {

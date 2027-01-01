@@ -224,6 +224,10 @@ Both interactive mode and `ask` use the coding agent; `ask` runs with a fresh in
 
 The agent can create and update a plan with `update_plan`. Each step is pending, in progress, completed, blocked or cancelled. Blocked steps include a reason, and only one step can be in progress. Use `/plan` to view the latest plan. Plans are saved in the session and included in the context after compaction. A stopped or failed turn marks in-progress work blocked, so inspect actual changes before resuming.
 
+### Pasting content
+
+Paste text, multiline text, or an image file path. Text longer than 1,000 characters is collapsed in the editor and expanded when sent; each text paste is limited to 4 MB. Use Ctrl+V, Alt+V or right-click in the editor to paste from the system clipboard, or paste a PNG, JPEG, GIF, or WebP file path. Non-image files are pasted as paths; their contents are not read automatically. Backspace or Delete removes a nearby placeholder. Images are limited to 10 MB and 16 million pixels each, with at most four images and 20 MB per message. Images are saved in the session and sent to the selected model, which must support image input. Try Alt+V if your terminal intercepts Ctrl+V.
+
 ### Copy a reply
 
 Drag directly over the conversation to select text, then press Ctrl+C or Enter to copy, or Esc to clear. Scroll while dragging to extend the selection across the viewport. Enter `/copy` to open the latest assistant reply as its original Markdown. Use ↑/↓ to move by source line, hold Shift with ↑/↓ or PageUp/PageDown to extend the selection across the reply, or press Ctrl+A to select all. Enter copies the selection and Esc closes the panel. Mouse wheel moves through lines, and Shift+wheel extends the selection where the terminal sends the modifier. The system clipboard needs `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS, or PowerShell on Windows. Aster reports a failure if none is available. Terminal-native selection remains available according to your terminal’s own mouse-selection shortcut.

@@ -131,6 +131,14 @@ fn openai_message(message: &Message) -> Value {
     match message {
         Message::System { text } => json!({"role":"system","content":text}),
         Message::User { text } => json!({"role":"user","content":text}),
+        Message::UserImages { text, images } => {
+            let mut content = Vec::new();
+            if !text.is_empty() {
+                content.push(json!({"type":"text","text":text}));
+            }
+            content.extend(images.iter().map(|image| json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}", image.media_type, image.data_base64)}})));
+            json!({"role":"user","content":content})
+        }
         Message::ToolResult { result } => {
             json!({"role":"tool","tool_call_id":result.call_id,"content":result.output})
         }
@@ -214,6 +222,23 @@ impl AgentRunner for MockAgent {
 mod tests {
     use super::*;
     use domain::ToolResult;
+
+    #[test]
+    fn images_are_sent_as_multimodal_chat_content() {
+        let message = Message::UserImages {
+            text: "describe".into(),
+            images: vec![domain::ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "YWJj".into(),
+            }],
+        };
+        let mapped = openai_message(&message);
+        assert_eq!(mapped["content"][0]["text"], "describe");
+        assert_eq!(
+            mapped["content"][1]["image_url"]["url"],
+            "data:image/png;base64,YWJj"
+        );
+    }
 
     #[test]
     fn context_cache_identity_hides_endpoint_and_changes_with_model() {
